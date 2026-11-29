@@ -60,7 +60,7 @@ default_config = {
     "upload_retry_wait": 30,   #上传重试等待时间，单位为秒（默认30秒）
     "upload_max_retries": ""   #上传最大重试次数，默认为空，表示无限次重试
 }
-CONFIG_PATH = 'OBU6.3.json'   #配置文件路径（与程序同目录）
+CONFIG_PATH = 'OBU6.4.json'   #配置文件路径（与程序同目录）
 
 # 注意：运行期对 config 的修改（上传被临时禁用、路径为空时禁用精确备份等）只作用于当前进程，绝不写回配置文件。
 # 唯一例外是精确备份跑完一次后把 accurate_backup_enable 永久置为 False（copytree 合并式覆盖会污染备份目录，
@@ -117,7 +117,7 @@ if config.get('save_log'):   #检查是否启用日志保存功能
             os.remove('OBUlatest.log')   #删除旧日志文件
     log_file = open('OBUlatest.log', 'a', encoding='utf-8')   #以追加模式打开日志文件
     # 写入版权信息和开始运行时间戳到控制台和日志文件
-    header = 'Office Backup Utilities 6.3\nCopyright (C) 2024-2026 TonyV2Intl\nSession starts at: ' + time.strftime('%Y-%m-%d %H:%M:%S')   #构建日志头信息
+    header = 'Office Backup Utilities 6.4\nCopyright (C) 2024-2026 TonyV2Intl\nSession starts at: ' + time.strftime('%Y-%m-%d %H:%M:%S')   #构建日志头信息
     print(header + '\n')   #打印到控制台
     log_file.write(header + '\n\n')   #写入日志文件
     log_file.flush()   #刷新文件缓冲区，确保日志消息立即写入文件

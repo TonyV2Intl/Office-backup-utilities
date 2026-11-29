@@ -1,7 +1,6 @@
 # [OBU] Office Backup Utilities
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/TonyV2Intl/Office-backup-utilities)
-[![Powered by OrcaRouter](https://img.shields.io/badge/Powered_by-OrcaRouter-2563eb)](https://www.orcarouter.ai/ref/ref_b2dd2f7a8c5461d33e17)
 
 **一个用来备份当前打开的PPT和Word文档并上传到云存储的Python小程序**  
 **A Python-based mini program for backing up currently opened Powerpoint & Word documents and uploading them to cloud storage.**  
@@ -14,19 +13,19 @@ The source code is open under the MIT license and is fully annotated. Study, com
 
 ## 版本选择
 
-**稳定版本：6.3（推荐，最新，功能全面）或4.2（经过长期使用，运行稳定，依赖项少）  
-6.3Core版本在仅保留6.3版本基本的本地备份功能与新特性的同时最小化了依赖项，可按需取用**
+**稳定版本：6.4（推荐，最新，功能全面）或4.2（经过长期使用，运行稳定，依赖项少）  
+6.4Core版本在仅保留6.4版本基本的本地备份功能与新特性的同时最小化了依赖项，可按需取用**
 
 |版本|本地备份|托盘图标|对接Openlist|对接123云盘|配置文件编辑器|
 |--|--|--|--|--|--|
-|**6.3**|✅（单个程序）|✅|✅|✅（可通过Openlist挂载）|✅|
-|**6.3Core**|✅（单个程序）|❌|❌|❌|✅|
+|**6.4**|✅（单个程序）|✅|✅|✅（可通过Openlist挂载）|✅|
+|**6.4Core**|✅（单个程序）|❌|❌|❌|✅|
 |5.0|✅（单个程序）|✅|❌|✅（直接通过Python对接）|✅|
 |4.2|✅（三个独立程序）|❌|❌|❌|❌|
 
 ## 技术架构与核心工作流程
 
-以下是 6.3 版本的核心技术栈与运行流程：
+以下是 6.4 版本的核心技术栈与运行流程：
 
 ```mermaid
 flowchart TD
@@ -200,7 +199,7 @@ flowchart TD
 | **MD5 校验机制** | 通过 `hashlib` 分块（8KB）计算文件 MD5；文件已存在时自动比对 MD5，未变化则跳过备份，变化才重新备份；替代原有的固定跳过次数方案，更智能准确 |
 | **多线程架构** | `threading` 实现多线程：OpenList 后台初始化线程、上传处理线程、精确备份子线程；使用 `threading.Lock` 保证上传队列操作原子性；守护线程随主程序自动退出 |
 | **超时检测机制** | 自定义 `@timeout` 装饰器，子线程计时 + 主线程执行；超过配置阈值（默认10分钟）自动重启程序；解决 Windows 7 开机自启时可能出现的主线程死锁问题 |
-| **配置管理** | JSON 格式配置文件（`OBU6.3.json`）；程序启动时自动读取并补全缺失配置项；支持运行时动态修改配置（如精确备份成功后自动禁用） |
+| **配置管理** | JSON 格式配置文件（`OBU6.4.json`）；程序启动时自动读取并补全缺失配置项；支持运行时动态修改配置（如精确备份成功后自动禁用） |
 | **日志系统** | 统一 `log_print` 函数，自动追加时间戳与运行计数；支持控制台输出与文件写入双渠道；日志文件 `OBUlatest.log`，支持自动归档前次日志为 `OBUprevious.log`；支持按来源（`source` 参数）分类日志 |
 | **OpenList 云存储对接** | 使用 `alist3==1.3.1` 库的异步 API（`AListAsync`）负责登录、目录操作；初始化时一次性拉取远端文件列表缓存（若远端目录为空 `null` 会做显式处理避免报错），后续本地比对避免重复登录；上传队列机制，支持失败重试与最大重试次数配置；自动删除远端同名旧文件后再上传；**支持两种上传模式并可在配置中切换**：`standard` 模式（默认）使用 alist3 原生整文件 PUT，兼容官方 OpenList 后端；`chunked` 模式使用自行实现的 `Stream Chunking` 客户端（90MB 块 + `Content-Range` 头，基于 `aiohttp`），兼容 [OpenList_Chunk](https://github.com/zmabin/OpenList_Chunk) 后端并可绕开 Cloudflare Free计划下100MB的最大上传文件大小限制 |
 | **托盘图标（仅全功能版）** | `pystray` + `Pillow` 实现系统托盘图标；右键菜单支持显示/隐藏控制台、退出程序；图标使用 Base64 编码内嵌，无需外部文件依赖 |
@@ -210,13 +209,13 @@ flowchart TD
 
 ## 使用方法
 
-### 6.3版本-直接运行（二进制文件）
+### 6.4版本-直接运行（二进制文件）
 
-1. 下载Release中的Officebackup6.3.exe（支持Windows7及以上系统）；如果要使用Openlist上传功能，请**自行部署 [OpenList](https://doc.oplist.org) 或其增强分支 [OpenList_Chunk](https://github.com/zmabin/OpenList_Chunk) 服务并挂载存储**，确保服务能在运行程序的环境下访问（除非是局域网访问（应该不可能），否则需要拥有公网可访问的域名/IP，或做好内网穿透）
+1. 下载Release中的Officebackup6.4.exe（支持Windows7及以上系统）；如果要使用Openlist上传功能，请**自行部署 [OpenList](https://doc.oplist.org) 或其增强分支 [OpenList_Chunk](https://github.com/zmabin/OpenList_Chunk) 服务并挂载存储**，确保服务能在运行程序的环境下访问（除非是局域网访问（应该不可能），否则需要拥有公网可访问的域名/IP，或做好内网穿透）
 2. 下载ConfigEditor.exe，放置在主程序的同级目录下，按需修改配置项，方法[见下](#配置文件编辑器config-editor)
 3. （可选）把程序放在某个隐蔽的角落，右键创建一个快捷方式，按win+r打开运行框，输入shell:startup，这个文件夹是Windows启动项的文件夹，把快捷方式丢进去就可以实现开机自动以最小化窗口运行（不能直接将程序放在此文件夹中，无法生效）
 
-### 6.3版本-从源码运行
+### 6.4版本-从源码运行
 
 1. 安装Python 3.8及以上版本  
 2. 在命令行中执行以下命令安装依赖：  
@@ -231,13 +230,13 @@ flowchart TD
     pip install -r requirements.txt
     ```
 
-    如果是6.3Core版本，只需要安装pywin32库：  
+    如果是6.4Core版本，只需要安装pywin32库：  
 
     ```shell
     pip install pywin32
     ```
 
-3. 下载Officebackup6.3.py和ConfigEditor.py，放置在同级目录下，使用方法[同上](#63版本-直接运行二进制文件)  
+3. 下载Officebackup6.4.py和ConfigEditor.py，放置在同级目录下，使用方法[同上](#64版本-直接运行二进制文件)  
 
 ### 4.2版本-直接运行（二进制文件）
 
@@ -270,7 +269,7 @@ flowchart TD
 
 ![ConfigEditor配置编辑页面](./ReadmeIMG/ConfigEditor1.png "ConfigEditor配置编辑页面")  
 
-在左上角选择程序对应的版本（6.3、6.3Core或5.0），在下方按需修改配置项，所有修改将实时保存到配置文件  
+在左上角选择程序对应的版本（6.4、6.4Core或5.0），在下方按需修改配置项，所有修改将实时保存到配置文件  
 
 在右上角可以进行这些操作：  
 
@@ -281,7 +280,7 @@ flowchart TD
 
 > [!IMPORTANT]
 >
-> 1. 6.3版本中，若要启用Openlist上传功能，必须填入Openlist的服务器URL、用户名和目标文件夹路径（即`openlist_url`、`openlist_username`和`openlist_target_folder`三个配置项），程序启动时将校验参数完整性，若不完整将强制禁用Openlist上传功能  
+> 1. 6.4版本中，若要启用Openlist上传功能，必须填入Openlist的服务器URL、用户名和目标文件夹路径（即`openlist_url`、`openlist_username`和`openlist_target_folder`三个配置项），程序启动时将校验参数完整性，若不完整将强制禁用Openlist上传功能  
 > 2. 填入的Openlist用户必须至少拥有`写入内容（创建/上传/修改）`和`删除`权限  
 > ![Openlist用户配置](./ReadmeIMG/OpenlistUser.png "Openlist用户配置")  
 
@@ -357,7 +356,7 @@ $~$
 > · `custom_progid` 或 `custom_backup_path` 为空时，功能仅在当前会话禁用并记录日志，不写回配置文件  
 > · ConfigEditor 的连通性测试不覆盖自定义 ProgID，验证请直接查看运行日志或备份目录  
 
-6.3版默认配置文件以及各配置项含义解释：  
+6.4版默认配置文件以及各配置项含义解释：  
 
 ```json
 {
@@ -406,7 +405,7 @@ $~$
 在此页面中，可以测试COM接口和网络存储的连通性：  
 
 * COM接口测试：检查能否正常捕获Powerpoint、Word和WPS实例，若捕获到则会列出打开的文件名称  
-* 网络存储连通性测试：需要先在左侧选择对应版本（6.3对应Openlist，5.0对应123云盘API），并确保配置文件内的相关参数完整，然后运行测试：6.3版本会尝试登录Openlist账号，并创建一个临时文件，运行上传和删除测试；5.0版本会发送HTTP GET请求到<https://open.123pan.com/api/v1/file/list>，检查返回状态码是否为200
+* 网络存储连通性测试：需要先在左侧选择对应版本（6.4对应Openlist，5.0对应123云盘API），并确保配置文件内的相关参数完整，然后运行测试：6.4版本会尝试登录Openlist账号，并创建一个临时文件，运行上传和删除测试；5.0版本会发送HTTP GET请求到<https://open.123pan.com/api/v1/file/list>，检查返回状态码是否为200
 
 ## 程序由来
 
@@ -578,3 +577,37 @@ $~$
 ·默认配置文件 JSON 示例新增 `openlist_upload_mode` 配置项
 ·新增 `openlist_upload_mode` 两种取值的详细说明
 ·新增从 OpenList 官方分支迁移到 OpenList_Chunk 的 TIP 提示
+
+### 2026-11-29（6.4发布）
+
+1. **修复托盘图标退出后残留**
+·原代码在 `icon.stop()` 后立即 `os._exit()`，而图标真正删除（`Shell_NotifyIcon(NIM_DELETE)`）发生在图标线程处理完 `WM_STOP` 之后，进程提前结束会在通知区域留下必须划过鼠标才消失的"幽灵图标"
+·新增 `stop_tray_icon()`：先置 `icon.visible = False` 同步触发删除，再 `stop()` 并等待图标线程退出，等待超时后兜底再删一次
+·托盘菜单退出、超时自动重启、控制台关闭/注销/关机事件、未捕获异常四条退出路径统一走该清理流程，`hide_tray_icon=true` 时所有清理均为空操作
+
+2. **配置文件读取加固**
+·解析失败时先备份为 `OBU6.4.json.bak-时间戳` 再重建默认配置，不再无声覆盖用户设置；原文件在重建成功前保持不动
+·写入改为临时文件 + `os.replace` 原子替换，避免断电或崩溃留下半截 JSON
+·读取使用 `utf-8-sig`，记事本保存的带 BOM 配置不再被误判为损坏
+·损坏判定扩大到 JSON 语法错误、非 UTF-8 编码、顶层不是对象
+
+3. **运行期状态不再写回配置文件**
+·上传被临时禁用、精确备份路径为空等运行期赋值只作用于当前进程，重启后仍按配置文件执行
+·唯一例外是精确备份开关：跑完一次（含复制中途失败）后永久写入 `false`，因为 `copytree` 的合并式覆盖会让备份目录残留已删除的文件、旧文件被反复覆盖
+
+4. **新增自定义 ProgID 备份**
+·新增 `custom_backup_enable`、`custom_progid`、`custom_backup_path`，可备份 WPS 文字（`KWPS.Application`）等未内置支持的 COM 应用
+·`custom_com_access_mode` 支持 `auto`（先 `GetObject` 再 `Dispatch`）、`getobject`、`dispatch` 三种获取方式
+·`custom_collection_attr` 支持自动探测 `Presentations` / `Documents`，也可手工指定属性名；填错时日志给出明确提示
+·复用统一的备份管线，MD5 判重、只读属性处理、SaveAs 兜底、上传入队与内置项完全一致
+
+5. **ConfigEditor 修复与增强**
+·"自定义 ProgID"分组新增"获取方式""集合属性"两个下拉框，前者只读、后者可直接输入其它属性名；打开旧配置时自动补全新增键
+·修复三处延迟执行的错误提示：回调在 `except` 块外引用 `e`，而 Python 3 在块结束时已删除该绑定，导致提示时抛 `NameError` 而不是显示失败原因
+·修复上传测试早于登录回调完成时结果永远不显示的问题
+·OpenList 测试的 `traceback.print_exc()` 移到 `except` 块内，可打印真实调用栈
+·清除全部 pyflakes 告警（4 处无占位符 f-string、无效 `nonlocal`、未使用赋值）
+
+6. **版本号升至 6.4**
+·主程序更名为 `Officebackup6.4.py`、`Officebackup6.4Core.py`，配置文件更名为 `OBU6.4.json`、`OBU6.4Core.json`
+·ConfigEditor 版本下拉、Nuitka 打包示例、README 与 `.gitignore` 同步更新
