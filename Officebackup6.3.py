@@ -55,21 +55,49 @@ default_config = {
     "upload_retry_wait": 30,   #上传重试等待时间，单位为秒（默认30秒）
     "upload_max_retries": ""   #上传最大重试次数，默认为空，表示无限次重试
 }
-try:   #读取配置文件
-    with open('OBU6.3.json', 'r', encoding='utf-8') as f:   #尝试读取配置文件（只读）
+CONFIG_PATH = 'OBU6.3.json'   #配置文件路径（与程序同目录）
+
+# 注意：运行期对 config 的修改（上传被临时禁用、路径为空时禁用精确备份等）只作用于当前进程，绝不写回配置文件。
+# 唯一例外是精确备份跑完一次后把 accurate_backup_enable 永久置为 False（copytree 合并式覆盖会污染备份目录，
+# 同一目录只允许备份一次），由 _persist_accurate_backup_disabled() 只改这一个键，其余键一律沿用磁盘现值。
+def _write_config_atomic(data, path=CONFIG_PATH):   #原子写入配置文件，避免断电或崩溃留下半截JSON
+    tmp_path = path + '.tmp'   #先写入临时文件
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)   #写入完整内容
+        f.flush()   #刷新Python缓冲区
+        os.fsync(f.fileno())   #落盘，确保数据真正写入磁盘
+    os.replace(tmp_path, path)   #同目录原子替换，旧文件要么完整保留、要么被完整替换
+
+def _backup_broken_config(path=CONFIG_PATH):   #解析失败的配置先备份，保留现场供用户手工恢复
+    backup_path = path + '.bak-' + time.strftime('%Y%m%d-%H%M%S')   #备份名带时间戳，避免覆盖旧备份
+    shutil.copy2(path, backup_path)   #复制而不是改名，原文件在重建成功前保持不动
+    return backup_path
+
+try:   #读取并解析配置文件
+    with open(CONFIG_PATH, 'r', encoding='utf-8-sig') as f:   #尝试读取配置文件（utf-8-sig 兼容记事本写入的BOM）
         config = json.load(f)   #加载JSON配置内容
+    if not isinstance(config, dict):   #顶层必须是对象，数组或字符串同样视为损坏
+        raise ValueError('Configuration root must be a JSON object')
+except FileNotFoundError:   #配置文件不存在（首次运行）
+    config = dict(default_config)   #使用默认配置的副本，避免后续运行期修改污染 default_config
+    _write_config_atomic(config)   #创建默认配置文件
+except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:   #配置文件无法解析
+    backup_path = _backup_broken_config()   #先备份损坏的原文件
+    print('Failed to parse ' + CONFIG_PATH + ': ' + str(e))   #提示解析失败原因
+    print('Original file has been backed up to ' + backup_path + ', rebuilding with default configuration')   #提示备份位置
+    config = dict(default_config)   #使用默认配置的副本
+    _write_config_atomic(config)   #再写入全新的默认配置
+else:   #解析成功，按默认配置补全缺失键
     config_changed = False   #标记配置是否有变更
     for key, value in default_config.items():   #如果现有配置文件有缺漏，根据默认配置项自动补全
         if key not in config:   #检查配置项是否存在
             config[key] = value   #添加缺失的配置项
             config_changed = True   #标记配置已变更
     if config_changed:   #如果配置文件有新增项，写回配置文件
-        with open('OBU6.3.json', 'w', encoding='utf-8') as f:   #以写入模式打开配置文件
-            json.dump(config, f, indent=4, ensure_ascii=False)   #写回更新后的配置
-except (FileNotFoundError, json.JSONDecodeError):   #若配置文件不存在或无法解析
-    config = default_config   #使用默认配置
-    with open('OBU6.3.json', 'w', encoding='utf-8') as f:   #在当前目录下根据默认配置文件创建（写入）
-        json.dump(config, f, indent=4, ensure_ascii=False)   #写入默认配置文件
+        _write_config_atomic(config)   #原子写回更新后的配置
+
+_config_snapshot = dict(config)   #记录启动时的配置快照，供精确备份自动关闭时作兜底基底（不含运行期临时改动）
+_accurate_backup_disabled_persisted = False   #精确备份的关闭是否已写入磁盘，避免重复写盘
 
 
 
@@ -461,9 +489,9 @@ def test_openlist_connection():   #测试OpenList连接（登录+目标文件夹
                 if not items:   #如果当前页为空
                     break   #退出循环
 
-                for item in items:   #遍历当前页项目
-                    if not item.get("is_dir", False):   #检查是否为文件（非文件夹）
-                        file_name = item.get("name", "")   #直接从API响应获取文件名
+                for entry in items:   #遍历当前页项目
+                    if not entry.get("is_dir", False):   #检查是否为文件（非文件夹）
+                        file_name = entry.get("name", "")   #直接从API响应获取文件名
                         files_set.add(file_name)   #添加到文件集合
 
                 if len(items) < per_page:   #检查是否为最后一页
@@ -614,6 +642,11 @@ def timeout(seconds, config_key=None):   #定义超时装饰器，seconds为默�
                         subprocess.Popen([current_exe])   #启动新进程
                         time.sleep(1)  # 给新进程启动时间
                     except Exception as e:   #启动失败
+                        # 此时日志文件已关闭（save_log 已置 False），只能写控制台；无控制台时忽略写入失败
+                        try:
+                            print('Failed to start a new instance: ' + str(e))   #记录首选的启动方式失败原因
+                        except Exception:   #控制台不可用（如 pythonw、无控制台的打包模式）
+                            pass
                         # 如果sys.argv[0]失败，尝试其他方法
                         try:
                             # 尝试使用__file__（适用于未打包的情况）
@@ -670,7 +703,6 @@ def remove_readonly(file_path):   #移除文件只读属性
         log_print(f"Error removing readonly from {file_path}: {e}")   #记录错误信息
 
 def _backup_open_files(save_folder, app_progid, use_get_object, collection_attr, file_type_label):   #通用备份函数，参数化不同Office应用的差异
-    global upload_queue   #声明全局上传队列变量
     try:   #开始异常捕获
         if not os.path.exists(save_folder):   #检查备份目录是否存在
             os.makedirs(save_folder)   #若不存在则创建备份目录（包括所有必要的父目录）
@@ -811,6 +843,32 @@ def save_open_WPS_files(ppt_save_folder):   #定义WPS保存函数，参数ppt_s
 
 
 
+def _persist_accurate_backup_disabled(reason=''):   #把精确备份开关永久置为False：运行期唯一的写盘例外
+    global _accurate_backup_disabled_persisted   #声明全局标志
+    config['accurate_backup_enable'] = False   #内存中立即生效，本轮结束后不再发起新的备份
+    if _accurate_backup_disabled_persisted:   #本次会话已经写过盘
+        return   #直接返回
+    _accurate_backup_disabled_persisted = True   #标记为已写盘，失败时再复位
+    base = None   #磁盘配置基底
+    try:
+        with open(CONFIG_PATH, 'r', encoding='utf-8-sig') as f:   #以磁盘现值为基底，保留运行期被ConfigEditor改过的其它设置
+            disk_config = json.load(f)   #读取磁盘配置
+        if isinstance(disk_config, dict):   #顶层必须是对象
+            base = disk_config   #采用磁盘内容
+    except Exception:   #文件被删、被独占占用或已损坏
+        base = None   #退回启动快照
+    if base is None:   #读不出磁盘配置
+        base = dict(_config_snapshot)   #使用启动时的快照，避免把上传临时禁用等运行期改动写进文件
+        log_print('Configuration file is unreadable, falling back to the startup snapshot to persist the change')
+    base['accurate_backup_enable'] = False   #只改这一个键，其余键保持原样
+    try:
+        _write_config_atomic(base)   #原子写回，断电不会留下半截JSON
+        _config_snapshot['accurate_backup_enable'] = False   #同步快照，后续兜底写盘不会又写回True
+        log_print('Accurate backup disabled permanently in ' + CONFIG_PATH + (' (' + reason + ')' if reason else ''))
+    except Exception as e:   #写盘失败（只读目录、磁盘满、文件被占用）
+        _accurate_backup_disabled_persisted = False   #复位标志，允许下次再尝试
+        log_print('Failed to write accurate_backup_enable=false to ' + CONFIG_PATH + ': ' + str(e) + ', disabled for this session only')
+
 def accurate_backup():   #定义精确备份函数
     global accurate_backup_running   #声明全局变量
     accurate_backup_running = True   #标记精确备份正在运行
@@ -828,17 +886,12 @@ def accurate_backup():   #定义精确备份函数
             copy_used_time=copy_end_time-copy_start_time  #计算复制所用时间
             log_print(f'Accurate backup completed successfully from {source_path} to {target_path} in {copy_used_time} s')  # 打印精确备份完成信息
             
-            config['accurate_backup_enable'] = False   #当前会话禁用精确备份功能
-            try:
-                with open('OBU6.3.json', 'w', encoding='utf-8') as f:   #打开配置文件
-                    json.dump(config, f, indent=4, ensure_ascii=False)   #写回配置
-                log_print('Accurate backup disabled after successful backup')   #记录禁用信息
-            except Exception as e:   #写入失败
-                log_print('Failed to update config file: ' + str(e))   #记录错误
+            _persist_accurate_backup_disabled('one-shot backup finished, target folder is no longer empty')   #永久关闭，避免对同一目录重复覆盖
         else:   #源文件夹不存在
             log_print('Source path for accurate backup does not exist: ' + source_path + ', wait for the next request')  # 打印源文件夹不存在信息，等待下次请求
     except Exception as e:   #捕获异常
         log_print('Accurate backup failed: ' + str(e))  # 打印精确备份失败信息
+        _persist_accurate_backup_disabled('previous run may have left partial data in the target folder')   #目标可能已被写入半截，同样永久关闭
     finally:   #无论成功或失败都执行
         accurate_backup_running = False   #标记精确备份已结束
     
