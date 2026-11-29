@@ -391,10 +391,11 @@ class ConfigEditor:
                 self.root.after(0, show_no_config)
                 return
         except Exception as e:
+            error_detail = str(e)   #在except块内先取出异常文本，闭包延迟到主线程执行时e已被Python删除
             def show_load_error():
                 for widget in self.conn_test_results_frame.winfo_children():
                     widget.destroy()
-                ttk.Label(self.conn_test_results_frame, text=f"加载配置文件失败: {str(e)}", foreground="red").pack(anchor=tk.W, padx=5, pady=2)
+                ttk.Label(self.conn_test_results_frame, text=f"加载配置文件失败: {error_detail}", foreground="red").pack(anchor=tk.W, padx=5, pady=2)
                 elapsed_time = time.time() - start_time
                 ttk.Label(self.conn_test_results_frame, text=f"测试用时: {elapsed_time:.3f} 秒").pack(anchor=tk.W, padx=5, pady=5)
             self.root.after(0, show_load_error)
@@ -431,7 +432,7 @@ class ConfigEditor:
                             result_frame = ttk.LabelFrame(self.conn_test_results_frame, text="123云盘: 连通性测试成功")
                             result_frame.pack(fill=tk.X, padx=5, pady=2)
                             ttk.Label(result_frame, text=f"  Client ID: {client_id}").pack(anchor=tk.W, padx=10, pady=1)
-                            ttk.Label(result_frame, text=f"  测试状态: 成功").pack(anchor=tk.W, padx=10, pady=1)
+                            ttk.Label(result_frame, text="  测试状态: 成功").pack(anchor=tk.W, padx=10, pady=1)
                             ttk.Label(result_frame, text=f"  响应状态码: {response.status_code}").pack(anchor=tk.W, padx=10, pady=1)
                             elapsed_time = time.time() - start_time
                             ttk.Label(self.conn_test_results_frame, text=f"测试用时: {elapsed_time:.3f} 秒").pack(anchor=tk.W, padx=5, pady=5)
@@ -445,10 +446,11 @@ class ConfigEditor:
                         
                         self.root.after(0, show_success if response.status_code == 200 else show_failure)
                     except Exception as e:
+                        error_detail = str(e)   #同上：先固化异常文本，供主线程回调使用
                         def show_error():
                             for widget in self.conn_test_results_frame.winfo_children():
                                 widget.destroy()
-                            ttk.Label(self.conn_test_results_frame, text=f"123云盘: 连通性测试错误 - {str(e)}", foreground="red").pack(anchor=tk.W, padx=5, pady=2)
+                            ttk.Label(self.conn_test_results_frame, text=f"123云盘: 连通性测试错误 - {error_detail}", foreground="red").pack(anchor=tk.W, padx=5, pady=2)
                             elapsed_time = time.time() - start_time
                             ttk.Label(self.conn_test_results_frame, text=f"测试用时: {elapsed_time:.3f} 秒").pack(anchor=tk.W, padx=5, pady=5)
                         self.root.after(0, show_error)
@@ -494,13 +496,13 @@ class ConfigEditor:
                             result_frame.pack(fill=tk.X, padx=5, pady=2)
                             ttk.Label(result_frame, text=f"  服务器 URL: {openlist_url}").pack(anchor=tk.W, padx=10, pady=1)
                             ttk.Label(result_frame, text=f"  用户名: {openlist_username}").pack(anchor=tk.W, padx=10, pady=1)
-                            ttk.Label(result_frame, text=f"  上传测试进行中...", foreground="blue").pack(anchor=tk.W, padx=10, pady=1)
+                            ttk.Label(result_frame, text="  上传测试进行中...", foreground="blue").pack(anchor=tk.W, padx=10, pady=1)
                         
                         # 更新上传测试结果
                         def update_upload_result(result_data):
-                            nonlocal result_frame
                             if not result_frame:
-                                return
+                                # 上传测试可能比登录回调更早完成，此时结果框还没建好，先补建一次
+                                show_login_success()
                             
                             # 移除之前的"上传测试进行中..."标签
                             for widget in result_frame.winfo_children():
@@ -511,14 +513,14 @@ class ConfigEditor:
                             # 添加新的上传测试结果
                             if result_data['upload_success']:
                                 if result_data['delete_success']:
-                                    ttk.Label(result_frame, text=f"  上传/删除测试: 成功", foreground="green").pack(anchor=tk.W, padx=10, pady=1)
+                                    ttk.Label(result_frame, text="  上传/删除测试: 成功", foreground="green").pack(anchor=tk.W, padx=10, pady=1)
                                 else:
                                     ttk.Label(result_frame, text=f"  上传测试: 成功 (删除失败: {result_data['delete_error']})", foreground="orange").pack(anchor=tk.W, padx=10, pady=1)
                             else:
                                 if result_data['upload_error']:
                                     ttk.Label(result_frame, text=f"  上传测试: 错误 - {result_data['upload_error']}", foreground="red").pack(anchor=tk.W, padx=10, pady=1)
                                 else:
-                                    ttk.Label(result_frame, text=f"  上传测试: 失败", foreground="red").pack(anchor=tk.W, padx=10, pady=1)
+                                    ttk.Label(result_frame, text="  上传测试: 失败", foreground="red").pack(anchor=tk.W, padx=10, pady=1)
                             
                             # 添加测试用时
                             elapsed_time = time.time() - start_time
@@ -574,7 +576,7 @@ class ConfigEditor:
                             try:
                                 user = AListUser(openlist_username, openlist_password)
                                 client = AListAsync(openlist_url)
-                                login_result = loop.run_until_complete(client.login(user))
+                                loop.run_until_complete(client.login(user))   #登录失败会抛异常，由外层except捕获
                                 
                                 # 显示登录成功信息
                                 self.root.after(0, show_login_success)
@@ -588,12 +590,13 @@ class ConfigEditor:
                         threading.Thread(target=run_async_test, daemon=True).start()
                         
                     except Exception as e:
+                        error_detail = str(e)   #同上：先固化异常文本，供主线程回调使用
+                        import traceback
+                        traceback.print_exc()   #此处仍在except块内，能打印真实调用栈
                         def show_openlist_error():
-                            import traceback
-                            traceback.print_exc()
                             for widget in self.conn_test_results_frame.winfo_children():
                                 widget.destroy()
-                            ttk.Label(self.conn_test_results_frame, text=f"OpenList: 连通性测试错误 - {str(e)}", foreground="red").pack(anchor=tk.W, padx=5, pady=2)
+                            ttk.Label(self.conn_test_results_frame, text=f"OpenList: 连通性测试错误 - {error_detail}", foreground="red").pack(anchor=tk.W, padx=5, pady=2)
                             elapsed_time = time.time() - start_time
                             ttk.Label(self.conn_test_results_frame, text=f"测试用时: {elapsed_time:.3f} 秒").pack(anchor=tk.W, padx=5, pady=5)
                         self.root.after(0, show_openlist_error)
