@@ -726,10 +726,15 @@ class ConfigEditor:
             return {
                 "ppt_backup_path": "C:\\Officebackup\\pptbackup",
                 "word_backup_path": "C:\\Officebackup\\wordbackup",
+                "custom_backup_path": "C:\\Officebackup\\custombackup",
                 "interval": 60,
                 "ppt_backup_enable": True,
                 "word_backup_enable": True,
                 "wps_backup_enable": True,
+                "custom_backup_enable": False,
+                "custom_progid": "",
+                "custom_com_access_mode": "auto",
+                "custom_collection_attr": "auto",
                 "upload_to_openlist_enable": True,
                 "openlist_url": "",
                 "openlist_username": "",
@@ -799,6 +804,9 @@ class ConfigEditor:
                 sections["功能开关"].append("upload_to_openlist_enable")
             sections[cloud_section] = [k for k in cloud_params if k in default_config]
         
+        # 添加自定义ProgID配置（仅当当前版本的默认配置包含这些键时显示）
+        sections["自定义 ProgID"] = [k for k in ["custom_backup_enable", "custom_progid", "custom_backup_path", "custom_com_access_mode", "custom_collection_attr"] if k in default_config]
+
         # 添加其他配置，只包含当前版本默认配置中存在的键
         sections["精确备份"] = [k for k in ["accurate_backup_enable", "accurate_backup_source_path", "accurate_backup_target_path"] if k in default_config]
         
@@ -857,6 +865,14 @@ class ConfigEditor:
             # 为OpenList上传模式提供下拉选择
             if key == "openlist_upload_mode":
                 combo = ttk.Combobox(frame, textvariable=var, values=["chunked", "standard"], state="readonly", takefocus=False)
+                combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+            # 自定义ProgID的获取方式：auto为自动回退，getobject仅连接，dispatch由COM启动
+            elif key == "custom_com_access_mode":
+                combo = ttk.Combobox(frame, textvariable=var, values=["auto", "getobject", "dispatch"], state="readonly", takefocus=False)
+                combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+            # 集合属性：auto为自动探测，也可直接输入Presentations、Documents或其它属性名
+            elif key == "custom_collection_attr":
+                combo = ttk.Combobox(frame, textvariable=var, values=["auto", "Presentations", "Documents"], state="normal", takefocus=False)
                 combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
             # 为路径类型的配置项添加浏览按钮
             elif "_path" in key:
@@ -1030,6 +1046,11 @@ class ConfigEditor:
             "accurate_backup_enable": "启用精确备份",
             "accurate_backup_source_path": "精确备份源路径",
             "accurate_backup_target_path": "精确备份目标路径",
+            "custom_backup_enable": "启用自定义 ProgID",
+            "custom_progid": "自定义 ProgID",
+            "custom_backup_path": "自定义备份路径",
+            "custom_com_access_mode": "获取方式",
+            "custom_collection_attr": "集合属性",
             "hide_tray_icon": "隐藏托盘图标",
             "show_console_window_at_startup": "启动时显示控制台",
             "save_log": "保存日志",

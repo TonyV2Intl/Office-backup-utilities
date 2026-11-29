@@ -26,12 +26,17 @@ default_config = {
     #指定备份路径，注意路径中的反斜杠需要转义
     "ppt_backup_path": "C:\\Officebackup\\pptbackup",   #PPT、WPS备份路径
     "word_backup_path": "C:\\Officebackup\\wordbackup",   #Word备份路径
+    "custom_backup_path": "C:\\Officebackup\\custombackup",   #自定义ProgID应用的备份路径
     #指定轮询间隔
     "interval": 60,   #指定执行完一轮操作后等待的时间间隔，单位为秒（默认60秒）
     #功能开启或禁用
     "ppt_backup_enable": True,   #PPT备份功能
     "word_backup_enable": True,   #Word备份功能
     "wps_backup_enable": True,   #WPS备份功能
+    "custom_backup_enable": False,   #自定义ProgID备份功能（用于WPS文字等未内置支持的兼容应用）
+    "custom_progid": "",   #自定义应用的COM ProgID，例如WPS文字的KWPS.Application
+    "custom_com_access_mode": "auto",   #获取COM对象的方式："auto"（先GetObject后Dispatch）、"getobject"（仅连接已运行实例）、"dispatch"（由COM启动）
+    "custom_collection_attr": "auto",   #文档集合属性名："auto"（依次探测Presentations、Documents）或手动填写，如Documents
     "upload_to_openlist_enable": True,   #上传到OpenList功能
     #OpenList参数
     "openlist_url": "",   #OpenList服务器URL
@@ -597,6 +602,11 @@ if config.get('accurate_backup_enable'):  # 检查精确备份功能是否启用
         log_print("Accurate backup disabled for this session, source path or target path for accurate backup is empty, please provide valid paths in the configuration file")
         config['accurate_backup_enable'] = False   #当前会话禁用（不修改配置文件）
 
+if config.get('custom_backup_enable'):   #检查自定义ProgID备份是否启用
+    if not (config.get('custom_progid') or '').strip() or not (config.get('custom_backup_path') or '').strip():   #ProgID或备份路径为空
+        log_print('Custom ProgID backup disabled for this session, custom_progid or custom_backup_path is empty, please provide valid values in the configuration file')
+        config['custom_backup_enable'] = False   #仅当前会话禁用，不写回配置文件
+
 
 
 # 超时装饰器函数 - 主线程执行函数，子线程计时
@@ -702,17 +712,43 @@ def remove_readonly(file_path):   #移除文件只读属性
     except Exception as e:   #捕获异常
         log_print(f"Error removing readonly from {file_path}: {e}")   #记录错误信息
 
+def _detect_collection_attr(app):   #自动探测应用暴露的文档集合属性，返回(属性名, 集合对象)
+    for attr in ('Presentations', 'Documents'):   #PPT/WPS演示用Presentations，Word/WPS文字用Documents
+        try:
+            collection = getattr(app, attr)   #尝试获取集合对象
+            _ = collection.Count   #访问Count以确认集合真实可用（属性不存在时会在此抛出异常）
+            return attr, collection   #探测成功
+        except Exception:   #该属性不存在或不可用，尝试下一个
+            continue
+    return None, None   #两种常见集合都不存在
+
 def _backup_open_files(save_folder, app_progid, use_get_object, collection_attr, file_type_label):   #通用备份函数，参数化不同Office应用的差异
     try:   #开始异常捕获
         if not os.path.exists(save_folder):   #检查备份目录是否存在
             os.makedirs(save_folder)   #若不存在则创建备份目录（包括所有必要的父目录）
             log_print('Target backup folder not found, created: ' + save_folder + ' successfully')   #打印成功创建备份目录的信息
         
-        if use_get_object:   #判断是否使用GetObject方式获取COM对象（WPS用）
+        if use_get_object is None:   #自动模式（自定义ProgID）：先尝试连接已运行实例，失败再启动
+            try:
+                app = win32.GetObject(Class=app_progid)   #尝试连接已运行的应用
+            except Exception:   #应用未运行时退回Dispatch
+                app = win32.Dispatch(app_progid)   #由COM启动应用
+        elif use_get_object:   #判断是否使用GetObject方式获取COM对象（WPS用）
             app = win32.GetObject(Class=app_progid)   #使用GetObject获取已运行的Office应用实例
         else:   #使用Dispatch方式（PPT/Word用）
             app = win32.Dispatch(app_progid)   #启动或连接到Office应用实例
-        file_collection = getattr(app, collection_attr)   #获取应用中所有打开的文档集合
+
+        if collection_attr is None:   #未指定集合属性时自动探测
+            collection_attr, file_collection = _detect_collection_attr(app)   #尝试Presentations、Documents
+            if file_collection is None:   #两种集合都不存在
+                log_print('No supported document collection found for ' + app_progid + ' (tried Presentations, Documents), skipped')
+                return   #跳过本次，等待下一轮
+        else:
+            try:
+                file_collection = getattr(app, collection_attr)   #获取应用中所有打开的文档集合
+            except AttributeError:   #手动填写的集合属性在该应用上不存在
+                log_print('Collection "' + str(collection_attr) + '" not found on ' + app_progid + ', check custom_collection_attr in the configuration file')
+                return   #跳过本次，等待下一轮
 
         any_backup_performed = False   #标记本轮是否有任何备份操作
         
@@ -839,6 +875,37 @@ def save_open_WPS_files(ppt_save_folder):   #定义WPS保存函数，参数ppt_s
         use_get_object=True,   #使用GetObject方式获取COM对象
         collection_attr='Presentations',   #演示文稿集合属性名
         file_type_label='WPS ppt'   #文件类型标签
+    )
+
+
+
+@timeout(seconds=600, config_key='backup_timeout')  #与其他备份入口一致的超时保护
+def save_open_custom_files():   #备份自定义ProgID应用中打开的文档
+    progid = str(config.get('custom_progid') or '').strip()   #读取ProgID并去除首尾空白
+    save_folder = str(config.get('custom_backup_path') or '').strip()   #读取自定义备份目录
+    if not progid or not save_folder:   #两者缺一不可
+        log_print('Custom ProgID or backup path is empty, skipped')   #记录跳过原因
+        return   #直接返回
+
+    access_mode = str(config.get('custom_com_access_mode') or 'auto').strip().lower()   #读取获取方式
+    if access_mode == 'getobject':   #仅连接已运行的实例
+        use_get_object = True
+    elif access_mode == 'dispatch':   #由COM启动应用或连接现有实例
+        use_get_object = False
+    else:   #auto或无法识别的值
+        if access_mode not in ('', 'auto'):   #拼写错误时提示并回退
+            log_print('Unknown custom_com_access_mode "' + access_mode + '", falling back to auto')
+        use_get_object = None   #自动：先GetObject，失败再Dispatch
+
+    collection_name = str(config.get('custom_collection_attr') or 'auto').strip()   #读取集合属性名
+    collection_attr = None if collection_name.lower() in ('', 'auto') else collection_name   #auto或留空表示自动探测
+
+    _backup_open_files(
+        save_folder=save_folder,   #备份保存路径
+        app_progid=progid,   #用户自定义的ProgID
+        use_get_object=use_get_object,   #获取方式
+        collection_attr=collection_attr,   #集合属性，None表示自动探测
+        file_type_label='custom application (' + progid + ')'   #文件类型标签
     )
 
 
@@ -1052,6 +1119,8 @@ while True:   #主线程无限循环，防止程序退出
         save_open_word_files(word_save_folder)   #执行Word备份
     if config.get('wps_backup_enable'):   #检查WPS备份功能是否启用
         save_open_WPS_files(ppt_save_folder)   #执行WPS备份
+    if config.get('custom_backup_enable'):   #检查自定义ProgID备份功能是否启用
+        save_open_custom_files()   #执行自定义应用备份
     if config.get('accurate_backup_enable') and not accurate_backup_running:  # 检查精确备份功能是否启用且未在运行
         backup_thread = threading.Thread(target=accurate_backup)   #创建精确备份线程
         backup_thread.daemon = True   #设置为守护线程

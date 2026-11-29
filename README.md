@@ -34,6 +34,7 @@ flowchart TD
     n_7("PPT备份函数")
     n_8("Word备份函数")
     n_9("WPS备份函数")
+    n_11("自定义ProgID备份函数")
     n_10("精确备份函数（在子线程中运行）")
     n_6("等待配置的轮询间隔")
   end
@@ -50,7 +51,8 @@ flowchart TD
   n_5 --> n_7
   n_7 --> n_8
   n_8 --> n_9
-  n_9 --> n_10
+  n_9 --> n_11
+  n_11 --> n_10
   n_10 -.-> n_6
   n_6 -.-> n_7
 ```
@@ -334,6 +336,27 @@ $~$
 > · 只有"源文件夹不存在"时才跳过本次并等待下一轮，该分支不会关闭功能  
 > · 如需再次备份，请在备份成功后手动重新启用该功能并（可选）更新源路径或目标路径  
 
+> [!NOTE]
+> **自定义 ProgID 说明**
+>
+> 内置的 WPS 备份只对接 WPS 演示（`KWPP.Application`），WPS 文字不在其列。自定义 ProgID 用于补齐这类未内置、但同样通过 COM 暴露 `Presentations` 或 `Documents` 集合的应用。
+>
+> **配置方法：**
+>
+> 1. 将 `custom_backup_enable` 设为 `true`，或通过 ConfigEditor 勾选"启用自定义 ProgID"
+> 2. `custom_progid` 填应用的 ProgID，例如 WPS 文字为 `KWPS.Application`、WPS 演示为 `KWPP.Application`
+> 3. `custom_backup_path` 为备份目录，默认 `C:\Officebackup\custombackup`，建议与 PPT/Word 目录分开，避免同名文件互相覆盖
+> 4. `custom_com_access_mode` 选择获取 COM 对象的方式：`auto` 先 `GetObject` 再回退 `Dispatch`；`getobject` 只连接已运行的实例；`dispatch` 由 COM 启动或连接
+> 5. `custom_collection_attr` 选择文档集合属性：`auto` 依次探测 `Presentations`、`Documents`；也可手动填 `Presentations`、`Documents` 或该应用实际暴露的其它属性名
+>
+> **运行机制：**
+>
+> · `custom_com_access_mode` 为 `auto` 时，先用 `GetObject` 连接已运行的实例，失败后才 `Dispatch`（可能启动应用）；无法识别的取值会记录日志并回退到 `auto`  
+> · `custom_collection_attr` 为 `auto` 或留空时，依次尝试 `Presentations` 和 `Documents`，两者都不可用时记录日志并跳过本轮；手动指定后若属性不存在，会提示检查该配置项  
+> · 与其它备份一致，只复制已保存到磁盘的文件，正在编辑未保存的部分不会被捕获  
+> · `custom_progid` 或 `custom_backup_path` 为空时，功能仅在当前会话禁用并记录日志，不写回配置文件  
+> · ConfigEditor 的连通性测试不覆盖自定义 ProgID，验证请直接查看运行日志或备份目录  
+
 6.3版默认配置文件以及各配置项含义解释：  
 
 ```json
@@ -341,12 +364,17 @@ $~$
     //指定备份路径，注意路径中的反斜杠需要转义
     "ppt_backup_path": "C:\\Officebackup\\pptbackup",   //PPT、WPS备份路径
     "word_backup_path": "C:\\Officebackup\\wordbackup",   //Word备份路径
+    "custom_backup_path": "C:\\Officebackup\\custombackup",   //自定义ProgID应用的备份路径
     //指定轮询间隔
     "interval": 60,   //指定执行完一轮操作后等待的时间间隔，单位为秒（默认60秒）
     //功能开启或禁用
     "ppt_backup_enable": true,   //PPT备份功能
     "word_backup_enable": true,   //Word备份功能
     "wps_backup_enable": true,   //WPS备份功能
+    "custom_backup_enable": false,   //自定义ProgID备份功能，用于WPS文字等未内置支持的兼容应用
+    "custom_progid": "",   //自定义应用的COM ProgID，例如WPS文字的KWPS.Application
+    "custom_com_access_mode": "auto",   //获取COM对象的方式："auto"（先GetObject后Dispatch）、"getobject"（仅连接已运行实例）、"dispatch"（由COM启动）
+    "custom_collection_attr": "auto",   //文档集合属性名："auto"（自动探测Presentations、Documents）或手动填写，如Documents
     "upload_to_openlist_enable": true,   //上传到OpenList功能
     //OpenList参数
     "openlist_url": "",   //OpenList服务器URL
@@ -367,8 +395,7 @@ $~$
     //超时和重试设置
     "backup_timeout": 600,   //备份操作超时时间，单位为秒（默认10分钟）
     "upload_retry_wait": 30,   //上传重试等待时间，单位为秒（默认30秒）
-    "upload_max_retries": "",   //上传最大重试次数，默认为空，表示无限次重试
-    "upload_cache_expire_seconds": 1800   //上传缓存有效期，单位为秒（默认为30分钟，与Openlist默认缓存有效期一致）
+    "upload_max_retries": ""   //上传最大重试次数，默认为空，表示无限次重试
 }
 ```
 
