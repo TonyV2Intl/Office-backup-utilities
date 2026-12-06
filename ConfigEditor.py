@@ -363,12 +363,110 @@ class ConfigEditor:
             # 未打开或错误，显示红色
             ttk.Label(self.com_test_results_frame, text=f"WPS: 未打开或错误 - {str(e)}", foreground="red").pack(anchor=tk.W, padx=5, pady=2)
         
+        # 测试当前配置中的自定义 ProgID
+        self.test_custom_progid()
+
         # 计算测试用时
         end_time = time.time()
         elapsed_time = end_time - start_time
         # 显示测试用时
         ttk.Label(self.com_test_results_frame, text=f"测试用时: {elapsed_time:.3f} 秒").pack(anchor=tk.W, padx=5, pady=5)
     
+    def test_custom_progid(self):
+        """按当前版本配置测试自定义 ProgID 的连接与文档集合"""
+        if "custom_progid" not in self.config_data:   #5.0等旧版本没有自定义ProgID配置
+            ttk.Label(self.com_test_results_frame, text=f"自定义 ProgID: 当前版本（{getattr(self, 'current_version', '未选择')}）不支持", foreground="gray").pack(anchor=tk.W, padx=5, pady=2)
+            return
+
+        progid = str(self.config_data.get("custom_progid") or "").strip()   #读取ProgID并去除首尾空白
+        if not progid:   #未填写时无需连接
+            ttk.Label(self.com_test_results_frame, text="自定义 ProgID: 未配置（custom_progid 为空）", foreground="gray").pack(anchor=tk.W, padx=5, pady=2)
+            return
+
+        try:
+            import win32com.client   #COM仅在Windows下可用
+        except ImportError:
+            ttk.Label(self.com_test_results_frame, text="自定义 ProgID: 当前系统不支持 COM（仅 Windows 可用）", foreground="gray").pack(anchor=tk.W, padx=5, pady=2)
+            return
+
+        mode = str(self.config_data.get("custom_com_access_mode") or "auto").strip().lower()   #获取方式
+        if mode == "getobject":   #仅连接已运行的实例
+            use_get_object = True
+        elif mode == "dispatch":   #由COM启动应用或连接现有实例
+            use_get_object = False
+        else:   #auto或无法识别的值，与主程序保持一致
+            use_get_object = None
+
+        collection_name = str(self.config_data.get("custom_collection_attr") or "auto").strip()   #集合属性名
+        collection_attr = None if collection_name.lower() in ("", "auto") else collection_name   #None表示自动探测
+
+        # 获取COM对象
+        try:
+            if use_get_object is None:   #auto：先连已运行实例，失败再启动
+                try:
+                    app = win32com.client.GetObject(Class=progid)
+                    access_note = "auto → GetObject"
+                except Exception:
+                    app = win32com.client.Dispatch(progid)
+                    access_note = "auto → Dispatch"
+            elif use_get_object:   #仅GetObject
+                app = win32com.client.GetObject(Class=progid)
+                access_note = "GetObject"
+            else:   #仅Dispatch
+                app = win32com.client.Dispatch(progid)
+                access_note = "Dispatch"
+        except Exception as e:
+            hint = ""
+            if use_get_object:   #GetObject失败通常是应用未运行
+                hint = "；若应用尚未打开，请把获取方式改为 auto 或 dispatch"
+            ttk.Label(self.com_test_results_frame, text=f"自定义 ProgID: 连接失败 - {str(e)}{hint}", foreground="red", wraplength=720, justify=tk.LEFT).pack(anchor=tk.W, padx=5, pady=2)
+            return
+
+        # 获取文档集合
+        try:
+            if collection_attr is None:   #自动探测Presentations / Documents
+                detected_attr = None
+                detected_collection = None
+                for attr in ("Presentations", "Documents"):
+                    try:
+                        candidate = getattr(app, attr)
+                        _ = candidate.Count   #访问Count确认集合真实可用
+                        detected_attr = attr
+                        detected_collection = candidate
+                        break
+                    except Exception:
+                        continue
+                if detected_attr is None:
+                    ttk.Label(self.com_test_results_frame, text=f"自定义 ProgID: 已连接（{progid}，{access_note}），但未找到 Presentations / Documents 集合，请手动填写 custom_collection_attr", foreground="orange", wraplength=720, justify=tk.LEFT).pack(anchor=tk.W, padx=5, pady=2)
+                    return
+                collection_attr = detected_attr
+                file_collection = detected_collection
+            else:   #使用手动填写的集合属性
+                file_collection = getattr(app, collection_attr)
+                _ = file_collection.Count
+        except Exception as e:
+            ttk.Label(self.com_test_results_frame, text=f"自定义 ProgID: 已连接（{progid}，{access_note}），但集合 {collection_attr} 不可用 - {str(e)}，请检查 custom_collection_attr", foreground="red", wraplength=720, justify=tk.LEFT).pack(anchor=tk.W, padx=5, pady=2)
+            return
+
+        # 显示连接结果与打开的文档
+        try:
+            file_count = file_collection.Count
+        except Exception:
+            file_count = 0
+        status_suffix = "" if self.config_data.get("custom_backup_enable") else "（该功能当前未启用）"
+        title = f"自定义 ProgID: 已连接（{progid}，{access_note}，集合 {collection_attr}）{status_suffix}"
+        if file_count > 0:
+            custom_frame = ttk.LabelFrame(self.com_test_results_frame, text=title)
+            custom_frame.pack(fill=tk.X, padx=5, pady=2)
+            for i in range(1, file_count + 1):
+                try:
+                    file_name = file_collection(i).Name
+                except Exception as e:
+                    file_name = f"<读取失败: {e}>"
+                ttk.Label(custom_frame, text=f"  - {file_name}", foreground="green").pack(anchor=tk.W, padx=10, pady=1)
+        else:
+            ttk.Label(self.com_test_results_frame, text=title + "，但无打开的文档", foreground="green").pack(anchor=tk.W, padx=5, pady=2)
+
     def test_cloud_connection(self):
         """测试云盘连通性"""
         import threading

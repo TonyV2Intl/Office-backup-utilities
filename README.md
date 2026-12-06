@@ -414,7 +414,7 @@ flowchart TD
 
 在此页面中，可以测试COM接口和网络存储的连通性：  
 
-* COM接口测试：检查能否正常捕获Powerpoint、Word和WPS实例，若捕获到则会列出打开的文件名称  
+* COM接口测试：检查能否正常捕获Powerpoint、Word和WPS实例，若捕获到则会列出打开的文件名称；配置了自定义 ProgID 时还会按当前配置的获取方式与集合属性测试连接，并列出该应用打开的文档
 * 网络存储连通性测试：需要先在左侧选择对应版本（6.5对应Openlist，5.0对应123云盘API），并确保配置文件内的相关参数完整，然后运行测试：6.5版本会按所选登录方式连接Openlist（账号密码登录或使用长效令牌），并创建一个临时文件，运行上传和删除测试；5.0版本会发送HTTP GET请求到<https://open.123pan.com/api/v1/file/list>，检查返回状态码是否为200
 
 ## 程序由来
@@ -659,6 +659,7 @@ flowchart TD
 ·配置读取支持 BOM 并校验根节点必须是 JSON 对象，保存改为原子写
 ·连接测试登录失败会显示原因，不再停在"测试中"；测试上传显式覆盖，避免残留测试文件导致误报
 ·6.5Core 版本连通性测试给出明确提示（该版本没有云盘上传功能）
+·COM 接口测试新增“自定义 ProgID”一行：按当前配置的 `custom_progid`、`custom_com_access_mode`、`custom_collection_attr` 连接并列出文档，失败时给出获取方式、集合属性或 ProgID 的具体原因
 
 7. **清理**
 ·删除死代码 `is_file_in_upload_queue`、`is_file_on_openlist`、`file_skip_count`
