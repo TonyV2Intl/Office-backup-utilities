@@ -13,19 +13,19 @@ The source code is open under the MIT license and is fully annotated. Study, com
 
 ## 版本选择
 
-**稳定版本：6.4（推荐，最新，功能全面）或4.2（经过长期使用，运行稳定，依赖项少）  
-6.4Core版本在仅保留6.4版本基本的本地备份功能与新特性的同时最小化了依赖项，可按需取用**
+**稳定版本：6.5（推荐，最新，功能全面）或4.2（经过长期使用，运行稳定，依赖项少）<br>
+6.5Core版本在仅保留6.5版本基本的本地备份功能与新特性的同时最小化了依赖项，可按需取用**
 
 |版本|本地备份|托盘图标|对接Openlist|对接123云盘|配置文件编辑器|
 |--|--|--|--|--|--|
-|**6.4**|✅（单个程序）|✅|✅|✅（可通过Openlist挂载）|✅|
-|**6.4Core**|✅（单个程序）|❌|❌|❌|✅|
+|**6.5**|✅（单个程序）|✅|✅|✅（可通过Openlist挂载）|✅|
+|**6.5Core**|✅（单个程序）|❌|❌|❌|✅|
 |5.0|✅（单个程序）|✅|❌|✅（直接通过Python对接）|✅|
 |4.2|✅（三个独立程序）|❌|❌|❌|❌|
 
 ## 技术架构与核心工作流程
 
-以下是 6.4 版本的核心技术栈与运行流程：
+以下是 6.5 版本的核心技术栈与运行流程：
 
 ```mermaid
 flowchart TD
@@ -41,7 +41,7 @@ flowchart TD
   n_2("读取配置文件")
   n_3("初始化日志系统")
   n_4("设置控制台窗口显示/隐藏")
-  n_5("初始化全局变量（文件跳过计数 / SaveAs激活标记 / 会话出现标记）")
+  n_5("初始化全局变量（SaveAs激活标记 / 会话出现标记 / 强制上传标记）")
 
   n_1 --> n_2
   n_2 --> n_3
@@ -68,7 +68,7 @@ flowchart TD
         n_20("计算源文件与备份文件MD5")
         n_21{"MD5是否相同?"}
         n_22("移除目标文件只读属性")
-        n_23("使用shutil.copy2复制")
+        n_23("复制到 .part 后原子替换")
         n_24("修改备份文件修改时间")
         n_25("使用SaveAs方法备份
         标记SaveAs已激活")
@@ -114,80 +114,81 @@ flowchart TD
         n_i1("文件添加到上传队列")
         n_i2{"OpenList已初始化
         或正在初始化?"}
-        n_i3("登录OpenList")
-        n_i4{"登录成功?"}
-        n_i5("禁用上传功能")
-        n_i6("验证目标文件夹")
-        n_i7{"文件夹有效?"}
-        n_i8("获取远端文件列表
-        建立本地缓存")
-        n_i9("清理上传队列
-        移除已存在于远端的文件")
-        n_i10("初始化完成
-        触发上传线程")
+        n_i3("按登录方式获取客户端
+        账号+密码登录 / 装载长效令牌")
+        n_i4{"获取成功?"}
+        n_i5{"上传已被禁用?
+        （配置不完整）"}
+        n_i6("结束（仅当前会话禁用）")
+        n_i7("验证目标文件夹")
+        n_i8{"文件夹有效?"}
+        n_i9("拉取远端文件列表
+        更新缓存")
+        n_i10("清理上传队列
+        保留本地已变化项")
+        n_i11("标记就绪
+        启动上传线程")
+        n_i12("按 openlist_init_retry_enable
+        固定间隔重试，或仅本次会话禁用")
+        n_i13("结束")
     end
 
     n_i1 --> n_i2
-    n_i2 -->|是| n_i10
+    n_i2 -->|是| n_i13
     n_i2 -->|否| n_i3
     n_i3 --> n_i4
     n_i4 -->|否| n_i5
-    n_i4 -->|是| n_i6
-    n_i6 --> n_i7
-    n_i7 -->|否| n_i5
-    n_i7 -->|是| n_i8
-    n_i8 --> n_i9
+    n_i4 -->|是| n_i7
+    n_i7 --> n_i8
+    n_i8 -->|否| n_i5
+    n_i8 -->|是| n_i9
+    n_i5 -->|是| n_i6
+    n_i5 -->|否| n_i12
     n_i9 --> n_i10
+    n_i10 --> n_i11
 
     subgraph n_upload [OpenList 上传流程]
         n_u1("上传线程启动")
-        n_u2{"OpenList是否已初始化?"}
-        n_u3("等待初始化完成
-        退出线程")
-        n_u4{"队列是否为空?"}
-        n_u5("退出线程")
-        n_u6("取出第一个文件")
-        n_u7("登录OpenList")
-        n_u8{"登录成功?"}
-        n_u9("检查远端是否存在同名文件")
-        n_u10("删除远端旧文件")
-        n_u11("上传文件")
-        n_u12{"上传成功?"}
-        n_u13("从上传队列移除")
-        n_u14("添加到远端文件列表缓存")
-        n_u15("保留在队列中")
-        n_u16{"队列是否还有文件?"}
-        n_u17("等待配置的重试间隔")
-        n_u18{"达到最大重试次数?"}
-        n_u19("放弃上传")
+        n_u2{"队列为空或
+        上传已禁用?"}
+        n_u3("退出线程")
+        n_u4("取出下一个文件")
+        n_u5{"本地文件存在?"}
+        n_u6("移除失效队列项")
+        n_u7("复用或重新获取客户端")
+        n_u8("验证目标文件夹")
+        n_u9("上传（显式覆盖同名文件）")
+        n_u10{"上传成功?"}
+        n_u11("移除队列项
+        更新远端缓存")
+        n_u12("保留在队列中")
+        n_u13{"本轮有失败?"}
+        n_u14{"达到最大重试次数?"}
+        n_u15("等待重试间隔")
+        n_u16("放弃剩余文件并退出")
     end
 
     n_u1 --> n_u2
-    n_u2 -->|否| n_u3
-    n_u2 -->|是| n_u4
-    n_u4 -->|是| n_u5
-    n_u4 -->|否| n_u6
-    n_u6 --> n_u7
+    n_u2 -->|是| n_u3
+    n_u2 -->|否| n_u4
+    n_u4 --> n_u5
+    n_u5 -->|否| n_u6
+    n_u5 -->|是| n_u7
     n_u7 --> n_u8
-    n_u8 -->|否| n_u5
-    n_u8 -->|是| n_u9
-    n_u9 -->|存在| n_u10
-    n_u9 -->|不存在| n_u11
-    n_u10 --> n_u11
-    n_u11 --> n_u12
-    n_u12 -->|是| n_u13
-    n_u12 -->|否| n_u15
-    n_u13 --> n_u14
-    n_u14 --> n_u16
-    n_u15 --> n_u16
-    n_u16 -->|有失败文件| n_u17
-    n_u16 -->|没有| n_u5
-    n_u17 --> n_u18
-    n_u18 -->|是| n_u19
-    n_u18 -->|否| n_u6
-    n_u19 --> n_u5
+    n_u8 --> n_u9
+    n_u9 --> n_u10
+    n_u10 -->|是| n_u11
+    n_u10 -->|否| n_u12
+    n_u6 --> n_u13
+    n_u11 --> n_u13
+    n_u12 --> n_u13
+    n_u13 -->|否| n_u2
+    n_u13 -->|是| n_u14
+    n_u14 -->|是| n_u16
+    n_u14 -->|否| n_u15
+    n_u15 --> n_u4
 
-    n_i10 --> n_u1
+    n_i11 --> n_u1
 ```
 
 **核心技术栈：**
@@ -195,27 +196,27 @@ flowchart TD
 | 技术模块 | 实现方式与细节 |
 | --------- | ------------- |
 | **COM 组件交互** | 通过 `pywin32` 库的 `win32com.client` 与 Office 应用交互；PPT/Word 使用 `Dispatch` 方式，WPS 使用 `GetObject` 方式；支持通过 `SaveAs` 方法处理移动存储介质移除的异常场景 |
-| **文件操作** | 使用 `shutil.copy2` 复制文件并保留元数据；`os.utime` 自定义修改时间戳；自动处理只读文件属性（`remove_readonly`）；`shutil.copytree` 实现文件夹精确备份，支持 `dirs_exist_ok` |
-| **MD5 校验机制** | 通过 `hashlib` 分块（8KB）计算文件 MD5；文件已存在时自动比对 MD5，未变化则跳过备份，变化才重新备份；替代原有的固定跳过次数方案，更智能准确 |
-| **多线程架构** | `threading` 实现多线程：OpenList 后台初始化线程、上传处理线程、精确备份子线程；使用 `threading.Lock` 保证上传队列操作原子性；守护线程随主程序自动退出 |
-| **超时检测机制** | 自定义 `@timeout` 装饰器，子线程计时 + 主线程执行；超过配置阈值（默认10分钟）自动重启程序；解决 Windows 7 开机自启时可能出现的主线程死锁问题 |
-| **配置管理** | JSON 格式配置文件（`OBU6.4.json`）；程序启动时自动读取并补全缺失配置项；支持运行时动态修改配置（如精确备份成功后自动禁用） |
+| **文件操作** | 先复制到 `.part` 临时文件再用 `os.replace` 原子替换，保留元数据且中断不会留下半截备份；`os.utime` 自定义修改时间戳；自动处理只读文件属性（`remove_readonly`）；`shutil.copytree` 实现文件夹精确备份，支持 `dirs_exist_ok` |
+| **MD5 校验机制** | 通过 `hashlib` 分块（1MB）计算文件 MD5；文件已存在时自动比对 MD5，未变化则跳过备份，变化才重新备份；替代原有的固定跳过次数方案，更智能准确 |
+| **多线程架构** | `threading` 实现多线程：OpenList 后台初始化线程、上传处理线程、精确备份子线程、托盘图标线程；使用 `threading.Lock` 保证上传队列操作原子性；守护线程随主程序自动退出 |
+| **超时检测机制** | 自定义 `@timeout` 装饰器，使用 `threading.Timer` 计时 + 主线程执行；超过配置阈值（默认10分钟）自动重启程序；解决 Windows 7 开机自启时可能出现的主线程死锁问题 |
+| **配置管理** | JSON 格式配置文件（`OBU6.5.json`）；程序启动时自动读取并补全缺失配置项；支持运行时动态修改配置（如精确备份成功后自动禁用） |
 | **日志系统** | 统一 `log_print` 函数，自动追加时间戳与运行计数；支持控制台输出与文件写入双渠道；日志文件 `OBUlatest.log`，支持自动归档前次日志为 `OBUprevious.log`；支持按来源（`source` 参数）分类日志 |
-| **OpenList 云存储对接** | 使用 `alist3==1.3.1` 库的异步 API（`AListAsync`）负责登录、目录操作；初始化时一次性拉取远端文件列表缓存（若远端目录为空 `null` 会做显式处理避免报错），后续本地比对避免重复登录；上传队列机制，支持失败重试与最大重试次数配置；自动删除远端同名旧文件后再上传；**支持两种上传模式并可在配置中切换**：`standard` 模式（默认）使用 alist3 原生整文件 PUT，兼容官方 OpenList 后端；`chunked` 模式使用自行实现的 `Stream Chunking` 客户端（90MB 块 + `Content-Range` 头，基于 `aiohttp`），兼容 [OpenList_Chunk](https://github.com/zmabin/OpenList_Chunk) 后端并可绕开 Cloudflare Free计划下100MB的最大上传文件大小限制 |
+| **OpenList 云存储对接** | 使用 `alist3==1.3.1` 库的异步 API（`AListAsync`）负责登录、目录操作；初始化时拉取远端文件列表缓存（若远端目录为空 `null` 会做显式处理避免报错），缓存默认 30 分钟，到期后的下一次检查会在后台刷新；上传队列机制，支持失败重试与最大重试次数配置；直接覆盖远端同名文件；**支持两种上传模式并可在配置中切换**：`standard` 模式（默认）使用 alist3 原生整文件 PUT，兼容官方 OpenList 后端；`chunked` 模式使用自行实现的 `Stream Chunking` 客户端（90MB 块 + `Content-Range` 头，基于 `aiohttp`），兼容 [OpenList_Chunk](https://github.com/zmabin/OpenList_Chunk) 后端并可绕开 Cloudflare Free计划下100MB的最大上传文件大小限制 |
 | **托盘图标（仅全功能版）** | `pystray` + `Pillow` 实现系统托盘图标；右键菜单支持显示/隐藏控制台、退出程序；图标使用 Base64 编码内嵌，无需外部文件依赖 |
 | **控制台窗口控制** | `ctypes` 调用 Windows API（`GetConsoleWindow` + `ShowWindow`）控制控制台显示/隐藏；可配置启动时是否显示控制台窗口 |
 | **打包发布** | 使用 Nuitka 编译为单文件 `.exe`，`--onefile` 模式；`--windows-icon-from-ico` 设置程序图标；MSVC 编译器确保 Windows 7 兼容性；GitHub Actions 自动构建 |
-| **异常处理** | 分层异常捕获：COM 异常、文件操作异常、网络异常；全局异常处理器记录未捕获错误；关键操作失败时优雅降级（如 OpenList 连接失败自动禁用上传功能） |
+| **异常处理** | 分层异常捕获：COM 异常、文件操作异常、网络异常；全局异常处理器记录未捕获错误；关键操作失败时优雅降级（如 OpenList 连接失败按配置定时重试，重试关闭时仅当前会话禁用上传） |
 
 ## 使用方法
 
-### 6.4版本-直接运行（二进制文件）
+### 6.5版本-直接运行（二进制文件）
 
-1. 下载Release中的Officebackup6.4.exe（支持Windows7及以上系统）；如果要使用Openlist上传功能，请**自行部署 [OpenList](https://doc.oplist.org) 或其增强分支 [OpenList_Chunk](https://github.com/zmabin/OpenList_Chunk) 服务并挂载存储**，确保服务能在运行程序的环境下访问（除非是局域网访问（应该不可能），否则需要拥有公网可访问的域名/IP，或做好内网穿透）
+1. 下载Release中的Officebackup6.5.exe（支持Windows7及以上系统）；如果要使用Openlist上传功能，请**自行部署 [OpenList](https://doc.oplist.org) 或其增强分支 [OpenList_Chunk](https://github.com/zmabin/OpenList_Chunk) 服务并挂载存储**，确保服务能在运行程序的环境下访问（除非是局域网访问（应该不可能），否则需要拥有公网可访问的域名/IP，或做好内网穿透）
 2. 下载ConfigEditor.exe，放置在主程序的同级目录下，按需修改配置项，方法[见下](#配置文件编辑器config-editor)
 3. （可选）把程序放在某个隐蔽的角落，右键创建一个快捷方式，按win+r打开运行框，输入shell:startup，这个文件夹是Windows启动项的文件夹，把快捷方式丢进去就可以实现开机自动以最小化窗口运行（不能直接将程序放在此文件夹中，无法生效）
 
-### 6.4版本-从源码运行
+### 6.5版本-从源码运行
 
 1. 安装Python 3.8及以上版本  
 2. 在命令行中执行以下命令安装依赖：  
@@ -230,13 +231,13 @@ flowchart TD
     pip install -r requirements.txt
     ```
 
-    如果是6.4Core版本，只需要安装pywin32库：  
+    如果是6.5Core版本，只需要安装pywin32库：
 
     ```shell
     pip install pywin32
     ```
 
-3. 下载Officebackup6.4.py和ConfigEditor.py，放置在同级目录下，使用方法[同上](#64版本-直接运行二进制文件)  
+3. 下载Officebackup6.5.py和ConfigEditor.py，放置在同级目录下，使用方法[同上](#65版本-直接运行二进制文件)
 
 ### 4.2版本-直接运行（二进制文件）
 
@@ -269,7 +270,7 @@ flowchart TD
 
 ![ConfigEditor配置编辑页面](./ReadmeIMG/ConfigEditor1.png "ConfigEditor配置编辑页面")  
 
-在左上角选择程序对应的版本（6.4、6.4Core或5.0），在下方按需修改配置项，所有修改将实时保存到配置文件  
+在左上角选择程序对应的版本（6.5、6.5Core或5.0），在下方按需修改配置项，所有修改将实时保存到配置文件
 
 在右上角可以进行这些操作：  
 
@@ -280,11 +281,19 @@ flowchart TD
 
 > [!IMPORTANT]
 >
-> 1. 6.4版本中，若要启用Openlist上传功能，必须填入Openlist的服务器URL、用户名和目标文件夹路径（即`openlist_url`、`openlist_username`和`openlist_target_folder`三个配置项），程序启动时将校验参数完整性，若不完整将强制禁用Openlist上传功能  
-> 2. 填入的Openlist用户必须至少拥有`写入内容（创建/上传/修改）`和`删除`权限  
+> 1. 6.5版本中，若要启用Openlist上传功能，必须填入Openlist的服务器URL（`openlist_url`），并按登录方式提供凭据：账号+密码方式需填 `openlist_username`（密码可为空），长效令牌方式需填 `openlist_token`；`openlist_target_folder` 留空时使用根目录 `/`。程序启动时将校验参数完整性，若不完整将强制禁用Openlist上传功能
+> 2. 填入的Openlist用户建议至少拥有`写入内容（创建/上传/修改）`和`删除`权限（上传冲突处理与连通性测试会删除文件）<br>
 > ![Openlist用户配置](./ReadmeIMG/OpenlistUser.png "Openlist用户配置")  
 
-$~$
+> [!NOTE]
+> **OpenList 登录方式与连接重试**
+>
+> · `openlist_auth_mode` 选择登录方式：<br>
+> 　·`"password"`（默认）：使用 `openlist_username` + `openlist_password` 登录，启动时获取一次令牌并在进程内复用；令牌有效期以 OpenList 服务端为准（默认 48 小时），程序会在到期前约 5 分钟自动重新登录，`openlist_token_expire_hours` 应与服务端配置保持一致<br>
+> 　·`"token"`：使用长效令牌，不调用登录接口、不会过期；令牌在 OpenList 管理界面 → 其他 → 页面最底部获取，填入 `openlist_token`<br>
+> · 令牌方式下 `openlist_username`、`openlist_password`、`openlist_token_expire_hours` 不生效；两种方式都只要求 `openlist_url` 和对应凭据非空；`openlist_target_folder` 留空时使用根目录 `/`<br>
+> · 启动时连接失败（网络未就绪、OpenList 容器尚未启动等）不再整会话禁用上传：`openlist_init_retry_enable` 为 `true` 时按 `openlist_init_retry_interval`（默认 3600 秒）固定间隔重试，上传队列继续累积，连接恢复后自动补传；设为 `false` 则沿用旧行为，仅当前会话禁用<br>
+> · 远端文件列表缓存默认 30 分钟（`upload_cache_expire_seconds`），到期后的下一次检查会在后台重新拉取；在 OpenList 网页端删除文件而本地文件未变化时，最多延迟一个缓存周期（外加一个轮询间隔）才会重新上传
 
 > [!WARNING]
 > 如果Openlist上传时报413错误，请按下方步骤依次排查：
@@ -297,8 +306,6 @@ $~$
 > ![Cloudflare-仅DNS模式](./ReadmeIMG/CloudflareDNS.png "Cloudflare-仅DNS模式")
 > 3. 如果都不行或觉得不妥，建议直接通过IP加端口号访问，如有防火墙或安全组记得放开Openlist所在端口（若使用Docker部署，默认为5244）
 
-$~$
-
 > [!TIP]
 > **从Openlist官方分支迁移的方式**
 >
@@ -306,14 +313,10 @@ $~$
 > 2. 参阅OpenList_Chunk的[安装说明](https://github.com/zmabin/OpenList_Chunk/wiki/Migration-Instructions) 进行安装，如果使用Docker部署，启动后日志出现报错：`当前用户没有 ./data 目录（/opt/openlist/data）的写和/或执行权限`，这个错误是由于OpenList从v4.1.0版本开始为了安全而改用普通用户（UID 1001）运行容器所导致的，请运行`docker run --rm -v ./data:/opt/openlist/data axiilay/chown`来修复权限
 > 3. 启动Chunk分支的新容器，在管理页面还原配置，注意管理员和访客账户需要手动设置，无法通过配置文件还原
 
-$~$
-
 > [!NOTE]
 > 关于 `openlist_upload_mode` 的说明
 > ·`"standard"`（默认）：使用 alist3 库的原生上传方法，一次性 PUT 整个文件，兼容官方 OpenList 以及老版本的自建服务，但受 CDN 单次请求体大小限制影响较大
 > ·`"chunked"`：使用 **Stream Chunking + Content-Range** 的方式上传文件，每个HTTP请求仅携带90MB内容，兼容 OpenList_Chunk 后端，可有效绕过 CDN 上传大小限制；服务端零磁盘占用，通过 `io.Pipe` 直接将块管道入存储驱动
-
-$~$
 
 > [!NOTE]
 > **精确备份（文件夹备份）说明**
@@ -325,13 +328,14 @@ $~$
 > 1. 在配置文件中将 `accurate_backup_enable` 设为 `true`，或通过 ConfigEditor 勾选"启用精确备份"
 > 2. 设置 `accurate_backup_source_path`（源路径）为要备份的文件夹绝对路径
 > 3. 设置 `accurate_backup_target_path`（目标路径）为备份存放的文件夹绝对路径，在Config Editor中可以根据源路径在后方自动追加`源文件夹名称-backup`
-> 4. 确保源路径和目标路径均不为空，否则精确备份功能将自动禁用并记录日志；备份时，如果源文件夹不存在则跳过本次备份等待下次轮询
+> 4. 确保源路径和目标路径均不为空，否则跳过本次备份并记录日志；备份时，如果源文件夹不存在则跳过本次备份等待下次轮询
 >
 > **运行机制：**
 >
 > · 精确备份在每次轮询周期的独立守护线程中运行，不会阻塞主循环  
-> · 使用 `shutil.copytree` 实现完整目录复制，支持 `dirs_exist_ok=True`，允许备份已经有文件的目录
-> · 备份结束后（无论成功，还是因磁盘满、设备断开等原因失败）都会把 `accurate_backup_enable` 设为 `false` 并持久化到配置文件：此时目标目录已不再为空，重复复制只会造成合并式覆盖，源目录里已删除的文件也会残留在备份中  
+> · 使用 `shutil.copytree` 实现完整目录复制，支持 `dirs_exist_ok=True`，允许备份已经有文件的目录<br>
+> · 目标路径等于源路径或位于源目录内部时拒绝执行，仅当前会话禁用精确备份（不写盘），改好路径后重启即可恢复<br>
+> · 备份结束后（无论成功，还是因磁盘满、设备断开等原因失败）都会把 `accurate_backup_enable` 设为 `false` 并持久化到配置文件（写盘失败时仅本次会话生效）：此时目标目录已不再为空，重复复制只会造成合并式覆盖，源目录里已删除的文件也会残留在备份中<br>
 > · 只有"源文件夹不存在"时才跳过本次并等待下一轮，该分支不会关闭功能  
 > · 如需再次备份，请在备份成功后手动重新启用该功能并（可选）更新源路径或目标路径  
 
@@ -353,10 +357,10 @@ $~$
 > · `custom_com_access_mode` 为 `auto` 时，先用 `GetObject` 连接已运行的实例，失败后才 `Dispatch`（可能启动应用）；无法识别的取值会记录日志并回退到 `auto`  
 > · `custom_collection_attr` 为 `auto` 或留空时，依次尝试 `Presentations` 和 `Documents`，两者都不可用时记录日志并跳过本轮；手动指定后若属性不存在，会提示检查该配置项  
 > · 与其它备份一致，只复制已保存到磁盘的文件，正在编辑未保存的部分不会被捕获  
-> · `custom_progid` 或 `custom_backup_path` 为空时，功能仅在当前会话禁用并记录日志，不写回配置文件  
+> · `custom_progid` 或 `custom_backup_path` 为空时，仅在当前轮次跳过并记录日志，不写回配置文件<br>
 > · ConfigEditor 的连通性测试不覆盖自定义 ProgID，验证请直接查看运行日志或备份目录  
 
-6.4版默认配置文件以及各配置项含义解释：  
+6.5版默认配置文件以及各配置项含义解释：
 
 ```json
 {
@@ -376,11 +380,16 @@ $~$
     "custom_collection_attr": "auto",   //文档集合属性名："auto"（自动探测Presentations、Documents）或手动填写，如Documents
     "upload_to_openlist_enable": true,   //上传到OpenList功能
     //OpenList参数
-    "openlist_url": "",   //OpenList服务器URL
-    "openlist_username": "",   //OpenList用户名
-    "openlist_password": "",   //OpenList密码
-    "openlist_target_folder": "",   //目标文件夹路径（相对路径，根目录用"/"表示）
+    "openlist_url": "",   //OpenList服务器URL（含http://或https://）
+    "openlist_auth_mode": "password",   //登录方式："password"为账号+密码（默认），"token"为长效令牌
+    "openlist_username": "",   //OpenList用户名（账号+密码方式使用）
+    "openlist_password": "",   //OpenList密码（账号+密码方式使用）
+    "openlist_token": "",   //OpenList长效令牌（令牌方式使用，在管理界面-其他-最底部获取，不会过期）
+    "openlist_token_expire_hours": 48,   //账号+密码登录得到的令牌有效期，单位为小时（OpenList默认48小时）
+    "openlist_target_folder": "",   //目标文件夹路径（开头/可省略，程序会自动补全；留空或"/"表示根目录）
     "openlist_upload_mode": "standard",   //OpenList上传模式，"standard"为标准上传（alist3库的原生方式，默认，兼容官方OpenList后端），"chunked"为分块上传（绕过CDN大小限制，需使用OpenList_Chunk后端）
+    "openlist_init_retry_enable": true,   //OpenList初始化失败后是否按固定间隔自动重试
+    "openlist_init_retry_interval": 3600,   //初始化失败后的重试间隔，单位为秒（默认1小时）
     //文件夹精确备份功能
     "accurate_backup_enable": false,   //是否启用精确备份功能
     "accurate_backup_source_path": "",   //源路径，要备份的文件夹绝对路径
@@ -389,12 +398,13 @@ $~$
     "hide_tray_icon": false,   //是否隐藏托盘图标，True为隐藏，False为显示（默认）
     "show_console_window_at_startup": false,   //程序启动时显示控制台窗口，True为显示，False为隐藏（默认）
     "save_log": true,   //是否保存日志到OBUlatest.log文件，True为保存（默认），False为不保存
-    "archive_previous_log": true,   //是否在程序启动时归档之前的日志（重命名为OBUprevious.log），True为归档（默认），False为直接覆盖
+    "archive_previous_log": true,   //是否在程序启动时归档之前的日志（重命名为OBUprevious.log），True为归档（默认），False为直接删除旧日志
     "log_abnormal_upload": false,   //是否记录上传异常的文件到OBUabnormal.txt，True为记录，False为不记录（默认）
     //超时和重试设置
     "backup_timeout": 600,   //备份操作超时时间，单位为秒（默认10分钟）
     "upload_retry_wait": 30,   //上传重试等待时间，单位为秒（默认30秒）
-    "upload_max_retries": ""   //上传最大重试次数，默认为空，表示无限次重试
+    "upload_max_retries": "",   //上传最大重试次数，默认为空，表示无限次重试
+    "upload_cache_expire_seconds": 1800   //远端文件列表缓存有效期，单位为秒（默认30分钟）
 }
 ```
 
@@ -405,7 +415,7 @@ $~$
 在此页面中，可以测试COM接口和网络存储的连通性：  
 
 * COM接口测试：检查能否正常捕获Powerpoint、Word和WPS实例，若捕获到则会列出打开的文件名称  
-* 网络存储连通性测试：需要先在左侧选择对应版本（6.4对应Openlist，5.0对应123云盘API），并确保配置文件内的相关参数完整，然后运行测试：6.4版本会尝试登录Openlist账号，并创建一个临时文件，运行上传和删除测试；5.0版本会发送HTTP GET请求到<https://open.123pan.com/api/v1/file/list>，检查返回状态码是否为200
+* 网络存储连通性测试：需要先在左侧选择对应版本（6.5对应Openlist，5.0对应123云盘API），并确保配置文件内的相关参数完整，然后运行测试：6.5版本会按所选登录方式连接Openlist（账号密码登录或使用长效令牌），并创建一个临时文件，运行上传和删除测试；5.0版本会发送HTTP GET请求到<https://open.123pan.com/api/v1/file/list>，检查返回状态码是否为200
 
 ## 程序由来
 
@@ -608,6 +618,47 @@ $~$
 ·OpenList 测试的 `traceback.print_exc()` 移到 `except` 块内，可打印真实调用栈
 ·清除全部 pyflakes 告警（4 处无占位符 f-string、无效 `nonlocal`、未使用赋值）
 
-6. **版本号升至 6.4**
-·主程序更名为 `Officebackup6.4.py`、`Officebackup6.4Core.py`，配置文件更名为 `OBU6.4.json`、`OBU6.4Core.json`
-·ConfigEditor 版本下拉、Nuitka 打包示例、README 与 `.gitignore` 同步更新
+### 2026-12-06（6.5发布）
+
+1. **上传可靠性**
+·上传前不再删除远端同名文件，改为显式 `Overwrite` 覆盖，上传失败或进程中断时云端旧版本不再丢失
+·新增强制上传标记：本地内容已变化的文件即使远端同名也会重新上传，初始化清理队列时不再误丢弃
+·上传前检查本地文件是否存在，备份文件被清理或备份盘断开时移除失效队列项，不再无限重试刷日志
+·`upload_max_retries`、`upload_retry_wait` 非法时回退默认值，上传线程入口保证运行标志必定复位
+·SaveAs 分支补上上传开关判断；源文件恢复可读后清除 SaveAs 标记，恢复正常 MD5 比对
+
+2. **OpenList 登录与初始化**
+·新增 `openlist_auth_mode` 登录方式：`password`（账号+密码，默认，登录一次并复用令牌）或 `token`（长效令牌，不登录、不过期）
+·新增 `openlist_token`、`openlist_token_expire_hours`（默认 48 小时），密码方式在令牌到期前约 5 分钟自动重新登录
+·初始化失败不再整会话禁用上传：`openlist_init_retry_enable` 开启时按 `openlist_init_retry_interval`（默认 3600 秒）固定间隔重试，队列继续累积，连接恢复后自动补传
+·初始化、缓存刷新、连接测试遇到 401 时丢弃旧客户端并重新登录；认证判定改为 401 数字与明确短语，文件名含 token 不再误判
+·目标文件夹校验遇到 401 不再误判为路径无效并禁用上传；初始化过程异常必定复位启动标志
+·恢复 `upload_cache_expire_seconds` 远端文件缓存（默认 1800 秒），到期后台刷新，刷新失败保留旧缓存
+·上传模式增加白名单校验，未知取值回退 `standard`
+
+3. **本地备份可靠性**
+·备份写入 `.part` 临时文件，成功后再 `os.replace` 原子替换，中断不会留下半截文件或破坏旧备份
+·精确备份拒绝目标等于源或位于源目录内部，避免 `copytree` 自我递归；成功后仅原子写回 `accurate_backup_enable=false`
+·Core 版与标准版对齐：配置损坏先备份再重建、原子写、数值兜底、精确备份防护、SaveAs 标记复位、集合读取前失败不崩溃
+·MD5 计算块大小由 8 KB 提升至 1 MB
+
+4. **单实例与超时**
+·新增命名互斥体单实例保护，重复启动弹窗退出；超时重启携带 `--restarted` 参数，新实例等待旧实例释放后再启动
+·Core 版使用独立互斥体 `Local\OfficeBackupUtilitiesCore`，与标准版互不影响
+·超时计时改用 `threading.Timer` 并在退出时取消，避免计时线程残留与竞态
+
+5. **配置与日志健壮性**
+·配置读取支持 BOM，顶层非对象或编码错误按损坏处理；损坏文件先备份为 `.bak-时间戳` 再重建默认配置
+·配置写入统一改为临时文件 + `os.replace` 原子替换
+·`interval`、`backup_timeout`、`upload_retry_wait` 为 0 或非法值时，启动时自动回退默认值，避免忙轮询或立即重启
+·`log_print`、日志初始化、全局异常处理器增加异常保护，日志文件被占用、磁盘满或无控制台时不再中断备份或阻止启动
+
+6. **ConfigEditor**
+·新增"登录方式"只读下拉、长效令牌与令牌有效期输入
+·整数字段增加范围校验与失焦恢复，只接受 ASCII 数字，上标 `²` 等字符不再触发异常
+·配置读取支持 BOM 并校验根节点必须是 JSON 对象，保存改为原子写
+·连接测试登录失败会显示原因，不再停在"测试中"；测试上传显式覆盖，避免残留测试文件导致误报
+·6.5Core 版本连通性测试给出明确提示（该版本没有云盘上传功能）
+
+7. **清理**
+·删除死代码 `is_file_in_upload_queue`、`is_file_on_openlist`、`file_skip_count`

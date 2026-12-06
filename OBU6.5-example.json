@@ -12,10 +12,15 @@
     "custom_collection_attr": "auto",
     "upload_to_openlist_enable": true,
     "openlist_url": "",
+    "openlist_auth_mode": "password",
     "openlist_username": "",
     "openlist_password": "",
+    "openlist_token": "",
+    "openlist_token_expire_hours": 48,
     "openlist_target_folder": "",
     "openlist_upload_mode": "standard",
+    "openlist_init_retry_enable": true,
+    "openlist_init_retry_interval": 3600,
     "accurate_backup_enable": false,
     "accurate_backup_source_path": "",
     "accurate_backup_target_path": "",
@@ -26,5 +31,6 @@
     "log_abnormal_upload": false,
     "backup_timeout": 600,
     "upload_retry_wait": 30,
-    "upload_max_retries": ""
+    "upload_max_retries": "",
+    "upload_cache_expire_seconds": 1800
 }

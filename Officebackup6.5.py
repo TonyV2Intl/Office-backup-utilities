@@ -13,11 +13,44 @@ import sys   #导入sys模块，用于处理系统相关操作
 import traceback   #导入traceback模块，用于获取详细的异常信息
 import threading  #导入threading库，用于多线程操作
 import json  #导入json库，用于处理配置文件的读写
+import math  #导入math库，用于检查数值是否有限
+import re  #导入re库，用于精确匹配HTTP状态码
 import ctypes   #导入ctypes库，用于调用Windows API函数
 import subprocess  #导入subprocess模块，用于启动新进程
 import asyncio  #导入asyncio模块，用于异步操作
 
 
+#单实例互斥：避免托盘程序被重复启动后，两个进程同时轮转日志、对同一远端文件互删互传
+_single_instance_mutex = None   #保存互斥体句柄，进程存活期间不能释放
+
+def _acquire_single_instance():   #返回True表示可以继续启动
+    global _single_instance_mutex   #声明全局变量，持有句柄防止被回收
+    if os.name != 'nt':   #非Windows环境（语法检查、单元测试）不做限制
+        return True
+    try:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)   #使用独立的last_error，避免被其他调用覆盖
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]   #显式声明参数类型，防止64位句柄被截断
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        is_restarted = '--restarted' in sys.argv   #超时重启拉起的子进程需要等待旧进程退出
+        deadline = time.time() + (20 if is_restarted else 0)   #手动重复启动立即提示，重启场景最多等20秒
+        while True:
+            handle = kernel32.CreateMutexW(None, False, 'Local\\OfficeBackupUtilities')   #创建或打开同名互斥体
+            if not handle:   #创建失败（权限异常等）时放行，避免程序完全无法启动
+                return True
+            if ctypes.get_last_error() != 183:   #ERROR_ALREADY_EXISTS说明已有实例在运行
+                _single_instance_mutex = handle   #持有句柄直到进程结束
+                return True
+            kernel32.CloseHandle(handle)   #本进程不需要这个句柄
+            if time.time() >= deadline:   #等待超时，旧实例仍未退出
+                ctypes.windll.user32.MessageBoxW(None, 'Office Backup Utilities 6.5 已在运行，请勿重复启动。\n\nOffice Backup Utilities 6.5 is already running.', 'Office Backup Utilities', 0x40)
+                return False
+            time.sleep(0.25)   #等待旧进程释放互斥体
+    except Exception:   #任何API异常都不应阻止程序启动
+        return True
+
+if not _acquire_single_instance():   #已有实例在运行
+    sys.exit(0)   #直接退出，避免干扰正在运行的实例
 
 
 
@@ -40,10 +73,15 @@ default_config = {
     "upload_to_openlist_enable": True,   #上传到OpenList功能
     #OpenList参数
     "openlist_url": "",   #OpenList服务器URL
-    "openlist_username": "",   #OpenList用户名
-    "openlist_password": "",   #OpenList密码
+    "openlist_auth_mode": "password",   #OpenList登录方式："password"为账号+密码（默认），"token"为长效令牌
+    "openlist_username": "",   #OpenList用户名（账号+密码方式使用）
+    "openlist_password": "",   #OpenList密码（账号+密码方式使用）
+    "openlist_token": "",   #OpenList长效令牌（令牌方式使用，在管理界面-其他-最底部获取）
+    "openlist_token_expire_hours": 48,   #账号+密码登录得到的令牌有效期，单位为小时（OpenList默认48小时）
     "openlist_target_folder": "",   #目标文件夹路径（相对路径，根目录用"/"表示）
     "openlist_upload_mode": "standard",   #OpenList上传模式，"standard"为标准上传（原alist3库方式，默认，兼容官方OpenList后端），"chunked"为分块上传（绕过CDN大小限制，需OpenList_Chunk后端）
+    "openlist_init_retry_enable": True,   #OpenList初始化失败后是否定时重试
+    "openlist_init_retry_interval": 3600,   #初始化失败后的重试间隔，单位为秒（默认1小时）
     #文件夹精确备份功能
     "accurate_backup_enable": False,   #是否启用文件夹精确备份功能
     "accurate_backup_source_path": "",   #精确备份源文件夹路径
@@ -58,20 +96,29 @@ default_config = {
     #超时和重试设置
     "backup_timeout": 600,   #备份操作超时时间，单位为秒（默认10分钟）
     "upload_retry_wait": 30,   #上传重试等待时间，单位为秒（默认30秒）
-    "upload_max_retries": ""   #上传最大重试次数，默认为空，表示无限次重试
+    "upload_max_retries": "",   #上传最大重试次数，默认为空，表示无限次重试
+    "upload_cache_expire_seconds": 1800   #远端文件列表缓存有效期，单位为秒（默认30分钟）
 }
-CONFIG_PATH = 'OBU6.4.json'   #配置文件路径（与程序同目录）
+CONFIG_PATH = 'OBU6.5.json'   #配置文件路径（与程序同目录）
 
 # 注意：运行期对 config 的修改（上传被临时禁用、路径为空时禁用精确备份等）只作用于当前进程，绝不写回配置文件。
 # 唯一例外是精确备份跑完一次后把 accurate_backup_enable 永久置为 False（copytree 合并式覆盖会污染备份目录，
 # 同一目录只允许备份一次），由 _persist_accurate_backup_disabled() 只改这一个键，其余键一律沿用磁盘现值。
 def _write_config_atomic(data, path=CONFIG_PATH):   #原子写入配置文件，避免断电或崩溃留下半截JSON
     tmp_path = path + '.tmp'   #先写入临时文件
-    with open(tmp_path, 'w', encoding='utf-8') as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)   #写入完整内容
-        f.flush()   #刷新Python缓冲区
-        os.fsync(f.fileno())   #落盘，确保数据真正写入磁盘
-    os.replace(tmp_path, path)   #同目录原子替换，旧文件要么完整保留、要么被完整替换
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)   #写入完整内容
+            f.flush()   #刷新Python缓冲区
+            os.fsync(f.fileno())   #落盘，确保数据真正写入磁盘
+        os.replace(tmp_path, path)   #同目录原子替换，旧文件要么完整保留、要么被完整替换
+    except Exception:   #序列化或写入失败时清理临时文件
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:   #清理失败不掩盖原始异常
+            pass
+        raise
 
 def _backup_broken_config(path=CONFIG_PATH):   #解析失败的配置先备份，保留现场供用户手工恢复
     backup_path = path + '.bak-' + time.strftime('%Y%m%d-%H%M%S')   #备份名带时间戳，避免覆盖旧备份
@@ -87,9 +134,21 @@ except FileNotFoundError:   #配置文件不存在（首次运行）
     config = dict(default_config)   #使用默认配置的副本，避免后续运行期修改污染 default_config
     _write_config_atomic(config)   #创建默认配置文件
 except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:   #配置文件无法解析
-    backup_path = _backup_broken_config()   #先备份损坏的原文件
-    print('Failed to parse ' + CONFIG_PATH + ': ' + str(e))   #提示解析失败原因
-    print('Original file has been backed up to ' + backup_path + ', rebuilding with default configuration')   #提示备份位置
+    try:
+        print('Failed to parse ' + CONFIG_PATH + ': ' + str(e))   #提示解析失败原因
+    except Exception:   #无控制台时忽略
+        pass
+    try:
+        backup_path = _backup_broken_config()   #先备份损坏的原文件
+        try:
+            print('Original file has been backed up to ' + backup_path + ', rebuilding with default configuration')   #提示备份位置
+        except Exception:   #无控制台时忽略
+            pass
+    except Exception as backup_error:   #备份失败（磁盘满、只读目录）不能阻止程序用默认配置启动
+        try:
+            print('Failed to back up broken configuration: ' + str(backup_error) + ', rebuilding with default configuration')   #提示备份失败
+        except Exception:   #无控制台时忽略
+            pass
     config = dict(default_config)   #使用默认配置的副本
     _write_config_atomic(config)   #再写入全新的默认配置
 else:   #解析成功，按默认配置补全缺失键
@@ -106,30 +165,84 @@ _accurate_backup_disabled_persisted = False   #精确备份的关闭是否已写
 
 
 
+_save_log_configured = bool(config.get('save_log'))   #记录配置文件中的原始值，供兜底快照还原
+
 if config.get('save_log'):   #检查是否启用日志保存功能
-    if os.path.exists('OBUlatest.log'):   #如果日志文件存在
-        if config.get('archive_previous_log'):   #如果启用归档功能
-            # 将旧日志重命名为OBUprevious.log
-            if os.path.exists('OBUprevious.log'):   #检查旧归档日志是否存在
-                os.remove('OBUprevious.log')   #删除旧归档日志
-            os.rename('OBUlatest.log', 'OBUprevious.log')   #重命名当前日志为归档日志
-        else:   #如果禁用归档功能，直接删除旧日志
-            os.remove('OBUlatest.log')   #删除旧日志文件
-    log_file = open('OBUlatest.log', 'a', encoding='utf-8')   #以追加模式打开日志文件
-    # 写入版权信息和开始运行时间戳到控制台和日志文件
-    header = 'Office Backup Utilities 6.4\nCopyright (C) 2024-2026 TonyV2Intl\nSession starts at: ' + time.strftime('%Y-%m-%d %H:%M:%S')   #构建日志头信息
-    print(header + '\n')   #打印到控制台
-    log_file.write(header + '\n\n')   #写入日志文件
-    log_file.flush()   #刷新文件缓冲区，确保日志消息立即写入文件
+    try:
+        if os.path.exists('OBUlatest.log'):   #如果日志文件存在
+            if config.get('archive_previous_log'):   #如果启用归档功能
+                # 将旧日志重命名为OBUprevious.log
+                if os.path.exists('OBUprevious.log'):   #检查旧归档日志是否存在
+                    os.remove('OBUprevious.log')   #删除旧归档日志
+                os.rename('OBUlatest.log', 'OBUprevious.log')   #重命名当前日志为归档日志
+            else:   #如果禁用归档功能，直接删除旧日志
+                os.remove('OBUlatest.log')   #删除旧日志文件
+        log_file = open('OBUlatest.log', 'a', encoding='utf-8')   #以追加模式打开日志文件
+        # 写入版权信息和开始运行时间戳到控制台和日志文件
+        header = 'Office Backup Utilities 6.5\nCopyright (C) 2024-2026 TonyV2Intl\nSession starts at: ' + time.strftime('%Y-%m-%d %H:%M:%S')   #构建日志头信息
+        try:
+            print(header + '\n')   #打印到控制台
+        except Exception:   #无控制台时忽略，日志仍写文件
+            pass
+        log_file.write(header + '\n\n')   #写入日志文件
+        log_file.flush()   #刷新文件缓冲区，确保日志消息立即写入文件
+    except Exception as e:   #日志被占用、目录只读或磁盘满时不能阻止程序启动
+        config['save_log'] = False   #本次会话不再尝试写日志
+        try:
+            print('Failed to initialize log file: ' + str(e) + ', logging disabled for this session')
+        except Exception:   #无控制台时连提示也无法输出
+            pass
+
+runid = 0   #日志序号必须在任何一次 log_print 之前初始化
 
 def log_print(msg, source='main'):   #定义日志打印函数
     global runid    #声明全局变量runid，以便在函数内修改其值
     runid+=1   #运行计数器累加
     log_msg= time.strftime('[%H:%M:%S-#') + str(runid) + '-' + source + '] ' + msg   # 打印带时间戳和来源的日志消息到控制台
-    print(log_msg)   # 打印日志消息到控制台
+    try:
+        print(log_msg)   # 打印日志消息到控制台（pythonw/无控制台时 stdout 为 None）
+    except Exception:   #控制台不可用时忽略，日志仍写文件
+        pass
     if config.get('save_log'):   #如果启用日志保存功能，则将日志消息写入日志文件
-        log_file.write(log_msg + '\n')   # 将日志消息写入日志文件
-        log_file.flush()   #刷新文件缓冲区，确保日志消息立即写入文件
+        try:
+            log_file.write(log_msg + '\n')   # 将日志消息写入日志文件
+            log_file.flush()   #刷新文件缓冲区，确保日志消息立即写入文件
+        except Exception:   #日志文件被关闭、磁盘满或被删除时不能让业务逻辑崩溃
+            config['save_log'] = False   #写不进去就停止尝试，避免每次日志都抛异常
+            try:
+                print(time.strftime('[%H:%M:%S]') + ' Log file is no longer writable, logging disabled for this session')
+            except Exception:   #无控制台时连提示也无法输出
+                pass
+
+
+
+def _numeric_config(key, default, minimum):   #读取数值配置，非法或过小时回退默认值
+    value = config.get(key, default)   #取当前配置值
+    try:
+        if isinstance(value, bool):   #True/False不是有效数值
+            raise ValueError
+        number = float(value)   #兼容JSON里的整数、浮点数和数字字符串
+    except (TypeError, ValueError, OverflowError):   #非数字内容或大到无法转换
+        log_print('Invalid ' + key + ' value ' + repr(value) + ', using default ' + str(default))   #记录回退原因
+        return default
+    if not math.isfinite(number) or number < minimum:   #NaN、无穷大、0或负数都不能用于sleep/计时
+        log_print('Invalid ' + key + ' value ' + repr(value) + ' (minimum ' + str(minimum) + '), using default ' + str(default))   #记录回退原因
+        return default
+    return int(number) if number.is_integer() else number   #整数值保持int，避免写回配置时变成60.0
+
+#数值配置兜底：0或非数字会让主循环忙轮询、超时线程立即重启，启动时统一纠正（只改内存，不写盘）
+for _key, _default, _minimum in (
+    ('interval', 60, 1),
+    ('backup_timeout', 600, 1),
+    ('upload_retry_wait', 30, 1),
+    ('openlist_init_retry_interval', 3600, 1),
+    ('openlist_token_expire_hours', 48, 1),
+    ('upload_cache_expire_seconds', 1800, 1),
+):
+    config[_key] = _numeric_config(_key, _default, _minimum)
+_config_snapshot = dict(config)   #快照同步为纠正后的值，兜底写盘不会把非法值带回去
+_config_snapshot['save_log'] = bool(config.get('save_log')) or _save_log_configured   #日志初始化失败只影响本次会话，不能永久写回false
+del _key, _default, _minimum   #清理临时循环变量
 
 
 
@@ -141,47 +254,46 @@ if not console_visible:   #如果配置为隐藏控制台窗口
 
 
 #初始化变量
-runid=0   #初始化运行计数器
-file_skip_count = defaultdict(int)   #使用字典记录每个文件的跳过次数（替代原全局skippedtime）
 SaveAs_method_activated = defaultdict(bool)  # 使用字典记录每个文件是否已激活SaveAs方法
 Existed_in_this_session = defaultdict(bool)  # 使用字典记录每个文件是否在本次运行中出现过，让之前会话中已经备份过的文件在程序重启后正常进行第一次备份
 upload_queue = []  # 初始化上传队列
+upload_queue_forced = set()  # 因本地内容变化而必须上传的文件名，初始化清理时不能按“远端同名”丢弃
 upload_thread_lock = threading.Lock()  # 上传线程锁，确保只有一个上传线程在运行
 upload_thread_running = False  # 上传线程运行标志
 openlist_remote_files = set()  # 远端OpenList目标文件夹中的文件列表（文件名集合）
+openlist_remote_files_updated_at = 0.0  # 远端文件列表最后一次成功刷新的时间
+openlist_remote_files_last_attempt = 0.0  # 远端文件列表最后一次尝试刷新的时间（失败退避用）
+openlist_cache_refresh_thread = None  # 后台刷新远端文件列表的线程
+openlist_cache_refresh_lock = threading.Lock()  # 保证同一时间只有一个刷新线程
+openlist_init_retry_at = 0.0  # 下次允许重试OpenList初始化的时间
 openlist_ready = False  # OpenList初始化完成标志
-openlist_init_started = False  # OpenList初始化线程启动标志（用于延迟初始化）
+openlist_init_started = False  # OpenList初始化线程启动标志（用于延迟初始化和失败重试）
+openlist_client = None  # 复用的OpenList客户端（初始化时登录一次，之后只刷新过期令牌）
+openlist_client_token_time = 0.0  # 当前令牌的获取时间
+openlist_client_lock = threading.Lock()  # 保护客户端与令牌的创建、失效
+_openlist_auth_mode_warned = False  # openlist_auth_mode 写错时只提示一次
 accurate_backup_running = False  # 精确备份线程运行标志
 icon = None   #托盘图标对象（在模块末尾创建，这里先初始化为None，确保退出流程可安全调用）
 icon_task = None   #托盘图标线程对象（未启用托盘时为None）
 shutdown_lock = threading.Lock()   #退出流程互斥锁，保证退出逻辑只执行一次
 shutdown_started = False   #退出流程是否已开始
 
-def is_file_in_upload_queue(file_name):   #检查文件是否已在上传队列中，避免重复入队
-    with upload_thread_lock:   #获取上传线程锁，保证线程安全
-        return any(item[0] == file_name for item in upload_queue)   #遍历队列检查文件名是否存在
-
-def add_to_upload_queue(file_name, file_path):   #原子性地添加文件到上传队列（检查+添加在同一锁内），并触发延迟初始化
-    global openlist_init_started   #声明全局变量openlist_init_started
+def add_to_upload_queue(file_name, file_path, force=False):   #原子性地添加文件到上传队列（检查+添加在同一锁内），并触发延迟初始化
+    added = False   #标记是否真正加入队列
     
     with upload_thread_lock:   #获取上传线程锁，保证原子操作
+        if force:   #本地内容已变化：即使远端同名也必须覆盖上传
+            upload_queue_forced.add(file_name)   #记录强制上传标记，初始化清理时保留
         if any(item[0] == file_name for item in upload_queue):   #检查文件是否已在队列中
             return False   #已存在则返回False，不重复添加
         upload_queue.append((file_name, file_path))   #添加文件到上传队列
-        
-        # 延迟初始化：如果OpenList未初始化且初始化线程未启动，则启动初始化线程
-        if not openlist_ready and not openlist_init_started and config.get('upload_to_openlist_enable'):   #检查初始化条件
-            openlist_init_started = True   #标记初始化线程已启动
-            init_thread = threading.Thread(target=init_openlist_async)   #创建初始化线程
-            init_thread.daemon = True   #设置为守护线程
-            init_thread.start()   #启动初始化线程
-            log_print('OpenList initialization triggered', source='openlist')   #记录日志
-    
-    return True   #添加成功返回True
+        added = True   #记录添加结果
 
-def is_file_on_openlist(file_name):   #检查文件是否存在于远端OpenList目标文件夹中（使用本地缓存）
-    return file_name in openlist_remote_files
+    if added:   #只有真正入队才检查初始化，避免重复入队时反复触发
+        _maybe_start_openlist_init()   #未初始化且已到重试时间时启动初始化线程
     
+    return added   #只有真正加入队列才返回True，便于调用方区分重复入队
+
 #从配置文件读取变量
 sleeptime=config.get('interval')   #轮询间隔（默认为60秒）
 ppt_save_folder=config.get('ppt_backup_path')   #ppt备份路径
@@ -196,9 +308,20 @@ openlist_username = ''   #OpenList用户名
 openlist_password = ''   #OpenList密码
 openlist_target_folder = '/'   #OpenList目标文件夹路径
 
+def _openlist_auth_mode():   #当前登录方式："password"（账号+密码）或"token"（长效令牌）
+    global _openlist_auth_mode_warned   #配置写错时只提示一次，避免每次上传都刷日志
+    mode = str(config.get('openlist_auth_mode') or 'password').strip().lower()
+    if mode not in ('password', 'token'):   #无法识别的取值按默认方式处理
+        if not _openlist_auth_mode_warned:
+            log_print('Unknown openlist_auth_mode ' + repr(mode) + ', falling back to password', source='openlist')
+            _openlist_auth_mode_warned = True
+        return 'password'
+    return mode
+
 if config.get('upload_to_openlist_enable'):   #只有启用上传功能时才进行相关初始化
-    try:   #尝试导入AList3SDK
-        from alist import AListUser, AListAsync   #导入AList3SDK，用于与OpenList/AList服务交互（1.3.1版本默认是同步API，需要指定使用AListAsync类已进行异步操作）
+    try:   #确认AList3SDK已安装
+        import importlib   #用import_module探测，避免为“只检查是否存在”留下未使用的导入
+        importlib.import_module('alist')   #真正的导入延迟到首次使用，未安装时在这里失败
     except ImportError:   #捕获导入异常
         log_print("alist3 not found, upload function disabled for this session")   #记录导入失败
         config['upload_to_openlist_enable'] = False   #当前会话禁用上传功能（不修改配置文件）
@@ -228,7 +351,11 @@ async def chunked_stream_upload(client, target_file_path, local_file_path):   #�
 
     file_size = os.path.getsize(local_file_path)   #获取本地文件大小
     if file_size == 0:   #如果是空文件
-        return await client.upload(target_file_path, local_file_path)   #空文件直接使用标准上传（无需分块）
+        client.headers['Overwrite'] = 'true'   #空文件同样显式覆盖，避免残留旧内容
+        try:
+            return await client.upload(target_file_path, local_file_path)   #空文件直接使用标准上传（无需分块）
+        finally:
+            client.headers.pop('Overwrite', None)   #不要把这个头带到后续请求
 
     encoded_path = quote(target_file_path)   #对目标文件路径进行URL编码
     base_headers = {   #构建基础请求头
@@ -275,17 +402,180 @@ async def chunked_stream_upload(client, target_file_path, local_file_path):   #�
 
 
 
-def upload_to_openlist_thread():   #在单独线程中执行上传操作
+def _openlist_token_seconds():   #账号+密码登录得到的令牌有效期（秒）
+    return _numeric_config('openlist_token_expire_hours', 48, 1) * 3600
+
+def _openlist_token_expired():   #判断当前令牌是否需要重新获取
+    if _openlist_auth_mode() == 'token':   #长效令牌不会过期，无需刷新
+        return False
+    if openlist_client is None:   #还没有登录过
+        return True
+    return time.time() - openlist_client_token_time >= max(_openlist_token_seconds() - 300, 60)   #提前5分钟刷新，避免上传途中过期
+
+async def _ensure_openlist_client_async(force=False):   #创建或复用OpenList客户端，仅在需要时登录
+    global openlist_client, openlist_client_token_time
+    if openlist_client is not None and not force and not _openlist_token_expired():   #令牌仍有效，直接复用
+        return openlist_client
+
+    from alist import AListUser, AListAsync   #延迟导入，未安装alist3时由调用方捕获
+    client = AListAsync(openlist_url)   #创建异步客户端
+
+    if _openlist_auth_mode() == 'token':   #长效令牌方式：直接作为Authorization使用，不调用登录接口
+        token = str(config.get('openlist_token') or '').strip()
+        if not token:   #令牌为空属于配置错误
+            raise ValueError('openlist_auth_mode is token but openlist_token is empty')
+        client.token = token   #上传和列目录都从client.token读取
+        client.headers['Authorization'] = token
+        log_print('OpenList client initialized with long-term token', source='openlist')
+    else:   #账号+密码方式：登录一次，之后复用返回的令牌
+        if not openlist_username:   #用户名为空属于配置错误
+            raise ValueError('openlist_auth_mode is password but openlist_username is empty')
+        await client.login(AListUser(openlist_username, openlist_password))   #失败会抛出异常
+        log_print('OpenList login successful, token will be refreshed every ' + str(config.get('openlist_token_expire_hours')) + ' hours', source='openlist')
+
+    openlist_client = client   #缓存客户端供后续上传和刷新复用
+    openlist_client_token_time = time.time()   #记录令牌获取时间
+    return client
+
+def _ensure_openlist_client(force=False):   #同步包装：上传线程、初始化线程、刷新线程都通过它取客户端
+    if openlist_client is not None and not force and not _openlist_token_expired():   #快速路径：令牌有效时直接复用，不创建事件循环
+        return openlist_client
+    with openlist_client_lock:   #保证并发场景下只登录一次
+        if openlist_client is not None and not force and not _openlist_token_expired():   #等锁期间可能已被其他线程登录
+            return openlist_client
+        return asyncio.run(_ensure_openlist_client_async(force))
+
+def _invalidate_openlist_client():   #令牌被服务端判定失效时丢弃缓存，下一轮重新登录
+    global openlist_client
+    with openlist_client_lock:
+        openlist_client = None
+
+def _is_openlist_auth_error(message):   #判断错误是否由令牌失效引起
+    text = str(message).lower()
+    if re.search(r'(?<!\d)401(?!\d)', text):   #只匹配独立的401，避免文件大小、路径中的数字误判
+        return True
+    return any(key in text for key in ('unauthorized', 'invalid token', 'token is invalid', 'token expired', 'token is expired', 'token has expired', 'authentication failed', 'not logged in', '未授权', '登录已过期'))   #不使用裸 token，避免文件名含 token 时误判
+
+async def _fetch_remote_files_async(client):   #拉取远端文件列表并整体替换缓存
+    global openlist_remote_files, openlist_remote_files_updated_at, openlist_remote_files_last_attempt
+    files_set = set()   #本次拉取结果
+    page = 1   #初始化页码
+    per_page = 100   #每页获取100个文件
+    try:
+        while True:   #循环获取所有分页
+            try:
+                data = json.dumps({   #构建请求体
+                    "path": openlist_target_folder,   #目标文件夹路径
+                    "password": "",   #文件夹密码（空）
+                    "page": page,   #页码
+                    "per_page": per_page,   #每页数量
+                    "refresh": False   #是否刷新缓存
+                })
+                r = await client._request("POST", "/api/fs/list", data=data, headers=dict(client.headers))   #复制请求头，避免与上传线程的临时Overwrite头相互影响
+                client._isBadRequest(r, "获取失败")   #检查请求是否成功（code != 200时抛出异常）
+                content = r.get("data", {}).get("content")   #获取文件列表内容（空文件夹时AList API返回null）
+                if content is None:   #如果内容为None（空文件夹）
+                    break   #退出循环，无需记录错误
+                items = content   #获取文件列表项
+            except Exception as e:   #任意一页失败都放弃本次刷新，保留旧缓存避免把“未拉到”误判成“远端不存在”
+                log_print('Failed to fetch remote file list (page ' + str(page) + '): ' + str(e), source='openlist')
+                if _is_openlist_auth_error(e):   #令牌被服务端拒绝时丢弃缓存，下次重新登录
+                    _invalidate_openlist_client()
+                    log_print('Remote file list rejected the token, will acquire a new one on next attempt', source='openlist')
+                return False
+
+            if not items:   #如果当前页为空
+                break   #退出循环
+
+            for entry in items:   #遍历当前页项目
+                if not entry.get("is_dir", False):   #检查是否为文件（非文件夹）
+                    files_set.add(entry.get("name", ""))   #添加到文件集合
+
+            if len(items) < per_page:   #检查是否为最后一页
+                break   #退出循环
+            page += 1   #页码加1
+
+        openlist_remote_files = files_set   #整体替换缓存，避免残留已删除的文件名
+        openlist_remote_files_updated_at = time.time()   #记录本次刷新时间
+        log_print('Fetched ' + str(len(files_set)) + ' files from remote folder', source='openlist')   #记录获取文件数量
+        return True
+    finally:
+        openlist_remote_files_last_attempt = time.time()   #无论成功失败都记录尝试时间，失败时按TTL退避
+
+def _refresh_remote_files_thread():   #后台刷新远端文件列表
+    try:
+        client = _ensure_openlist_client()   #复用已登录的客户端
+        asyncio.run(_fetch_remote_files_async(client))
+    except Exception as e:   #刷新失败不影响主循环，下次TTL到期再试
+        log_print('Failed to refresh remote file cache: ' + str(e), source='openlist')
+        if _is_openlist_auth_error(e):   #登录阶段就被拒绝时同样丢弃缓存
+            _invalidate_openlist_client()
+            log_print('Remote cache refresh rejected the token, will acquire a new one on next attempt', source='openlist')
+
+def _start_remote_cache_refresh():   #启动一次后台刷新（同一时间只允许一个）
+    global openlist_cache_refresh_thread
+    with openlist_cache_refresh_lock:
+        if openlist_cache_refresh_thread is not None and openlist_cache_refresh_thread.is_alive():   #已有刷新在跑
+            return
+        openlist_cache_refresh_thread = threading.Thread(target=_refresh_remote_files_thread)
+        openlist_cache_refresh_thread.daemon = True
+        openlist_cache_refresh_thread.start()
+
+def _openlist_cache_expired():   #远端文件缓存是否已过有效期
+    if openlist_remote_files_updated_at <= 0:   #从未成功拉取过，交由初始化流程处理
+        return False
+    newest = max(openlist_remote_files_updated_at, openlist_remote_files_last_attempt)   #失败尝试也计入，避免每轮都重试
+    return time.time() - newest >= _numeric_config('upload_cache_expire_seconds', 1800, 1)
+
+def _maybe_start_openlist_init():   #未初始化且到达重试时间时启动初始化线程
+    global openlist_init_started
+    if openlist_ready or openlist_init_started:   #已就绪或正在初始化
+        return
+    if not upload_queue:   #没有待上传文件时保持延迟初始化，避免空跑连接
+        return
+    if not config.get('upload_to_openlist_enable'):   #上传功能未启用
+        return
+    if time.time() < openlist_init_retry_at:   #还没到下次重试时间
+        return
+    openlist_init_started = True   #标记初始化线程已启动
+    log_print('OpenList initialization triggered', source='openlist')   #记录日志
+    init_thread = threading.Thread(target=init_openlist_async)
+    init_thread.daemon = True
+    try:
+        init_thread.start()
+    except Exception as e:   #线程创建失败时复位，避免永远不再尝试
+        openlist_init_started = False
+        log_print('Failed to start OpenList initialization thread: ' + str(e), source='openlist')
+
+def _get_openlist_upload_mode():   #上传模式白名单，未知取值回退标准上传
+    mode = str(config.get('openlist_upload_mode') or 'standard').strip().lower()
+    if mode not in ('standard', 'chunked'):   #拼写错误不能静默切到需要特殊后端的模式
+        log_print('Unknown openlist_upload_mode ' + repr(mode) + ', falling back to standard', source='openlist')
+        return 'standard'
+    return mode
+
+def _upload_to_openlist_thread():   #在单独线程中执行上传操作（主体）
     retry_count = 0   #初始化重试计数器
     max_retries = config.get('upload_max_retries')   #获取最大重试次数配置
     if max_retries is None or max_retries == "":   #如果未配置或为空
         max_retries = float('inf')  # 无限次重试
     else:   #否则转换为整数
-        max_retries = int(max_retries)
+        try:
+            max_retries = int(max_retries)   #兼容整数和数字字符串
+            if max_retries < 0:   #负数没有意义，按非法值处理
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):   #非数字内容不能让线程直接崩溃
+            log_print('Invalid upload_max_retries value ' + repr(max_retries) + ', fallback to unlimited retries', source='openlist')   #记录回退原因
+            max_retries = float('inf')  #回退为无限重试
 
     upload_retry_wait = config.get('upload_retry_wait', 30)   #获取重试等待时间配置
-    if upload_retry_wait is None or upload_retry_wait == "":   #如果未配置或为空
-        upload_retry_wait = 30   #默认为30秒
+    try:
+        upload_retry_wait = float(upload_retry_wait)   #兼容整数、浮点数和数字字符串
+        if not math.isfinite(upload_retry_wait) or upload_retry_wait < 1:   #0会在失败时形成紧凑重试循环
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):   #非数字或过小
+        log_print('Invalid upload_retry_wait value ' + repr(config.get('upload_retry_wait')) + ', fallback to 30 seconds', source='openlist')   #记录回退原因
+        upload_retry_wait = 30   #回退默认30秒
 
     while True:   #上传主循环
         # 当队列中有文件且上传功能启用时执行上传
@@ -304,39 +594,33 @@ def upload_to_openlist_thread():   #在单独线程中执行上传操作
             upload_start_time=datetime.datetime.now()   #记录上传操作开始时间
             
             try:
+                upload_mode = _get_openlist_upload_mode()   #白名单校验，未知值回退标准上传
+                client = _ensure_openlist_client()   #复用已登录客户端；令牌即将过期时会自动重新登录
+
                 # 定义异步上传函数
                 async def async_upload():
-                    # 初始化AList客户端和用户（使用异步API）
-                    user = AListUser(openlist_username, openlist_password)   #创建AList用户对象
-                    client = AListAsync(openlist_url)   #创建异步AList客户端
                     upload_result = False   #初始化上传结果标志
-                    
+                    if not os.path.exists(upload_source_path):   #备份文件已被清理或所在磁盘已断开
+                        log_print('Local file no longer exists, skip upload: ' + upload_file, source='openlist')   #记录跳过原因
+                        return None   #特殊返回值：外层据此移除队列项，避免无限重试
+
                     # 构造目标文件路径
                     if openlist_target_folder == '/':   #如果目标文件夹是根目录
                         target_file_path = '/' + upload_file   #直接拼接文件名
                     else:   #否则拼接目标文件夹路径
                         target_file_path = openlist_target_folder + '/' + upload_file
                     
-                    # 登录
-                    login_result = await client.login(user)   #异步执行登录
-                    if login_result:   #登录成功
-                        log_print('Login to OpenList successfully', source='openlist')   #记录日志
-                    else:   #登录失败
-                        error_str = 'Login failed'   #构建错误信息
-                        log_print('Login to OpenList failed', source='openlist')   #记录日志
-                        if config.get('log_abnormal_upload'):   #检查是否启用异常记录
-                            with open('OBUabnormal.txt', 'a', encoding='utf-8') as f:   #打开异常日志文件
-                                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} - {upload_file} - {error_str}\n")   #写入异常信息
-                        return False   #返回失败
-                    
                     # 检查目标文件夹是否有效（使用mkdir测试）
                     try:
                         await client.mkdir(openlist_target_folder)   #尝试创建目标文件夹（已存在则不报错）
                         log_print('Target folder validated: ' + openlist_target_folder, source='openlist')   #记录验证成功
-                    except Exception as e:   #创建失败，说明路径无效
-                        # 说明路径无效，当前会话禁用上传功能
+                    except Exception as e:   #创建失败：可能是路径无效，也可能是令牌失效
                         error_str = 'Target folder invalid: ' + str(e)   #构建错误信息
                         log_print('Target folder invalid: ' + openlist_target_folder + ', error: ' + str(e), source='openlist')   #记录错误
+                        if _is_openlist_auth_error(e):   #401/令牌失效不是路径问题，丢弃客户端后重试
+                            _invalidate_openlist_client()   #下一轮重新登录
+                            log_print('OpenList token rejected while validating target folder, will acquire a new one on next attempt', source='openlist')   #记录重登原因
+                            return False   #不禁用上传，交给外层重试
                         log_print('Upload function disabled for this session, please check target folder path  is valid in the configuration file', source='openlist')   #提示用户检查配置
                         if config.get('log_abnormal_upload'):   #检查是否启用异常记录
                             with open('OBUabnormal.txt', 'a', encoding='utf-8') as f:   #打开异常日志文件
@@ -344,21 +628,19 @@ def upload_to_openlist_thread():   #在单独线程中执行上传操作
                         config['upload_to_openlist_enable'] = False   #当前会话禁用上传功能（不修改配置文件）
                         return False   #返回失败
                     
-                    # 检查文件是否已存在，存在则删除
-                    try:
-                        await client.remove(target_file_path)   #尝试删除远端已存在的同名文件
-                        log_print('Existing file in OpenList deleted successfully: ' + upload_file, source='openlist')   #记录删除成功
-                    except Exception as e:   #删除失败，可能文件不存在
-                        log_print('No matching file found in OpenList or delete failed: ' + str(e) + ', upload will continue', source='openlist')   #记录并继续
-                    
+                    # 直接覆盖远端同名文件，不再预先删除：先删后传会在上传失败时同时丢掉新旧版本
                     # 上传文件
                     file_size = os.path.getsize(upload_source_path)   #获取本地文件大小
                     log_print('Uploading: ' + upload_file + ', file size: ' + str(round(file_size / 1024, 2)) + ' KB', source='openlist')   #记录上传信息
                     
                     # 根据配置的上传模式选择上传方法，添加错误处理
                     try:
-                        if config.get('openlist_upload_mode') == 'standard':   #标准上传模式（使用alist3库的原生upload方法）
-                            upload_result = await client.upload(target_file_path, upload_source_path)   #异步执行标准上传
+                        if upload_mode == 'standard':   #标准上传模式（使用alist3库的原生upload方法）
+                            client.headers['Overwrite'] = 'true'   #显式要求覆盖同名文件，避免服务端拒绝
+                            try:
+                                upload_result = await client.upload(target_file_path, upload_source_path)   #异步执行标准上传
+                            finally:
+                                client.headers.pop('Overwrite', None)   #不要把这个头带到后续请求
                         else:   #分块上传模式（默认，使用OpenList_Chunk的Stream Chunking绕过CDN上传大小限制）
                             upload_result = await chunked_stream_upload(client, target_file_path, upload_source_path)   #异步执行分块上传
                         if upload_result:   #上传成功
@@ -372,6 +654,9 @@ def upload_to_openlist_thread():   #在单独线程中执行上传操作
                     except Exception as e:   #捕获上传异常
                         error_str = str(e)   #获取异常信息
                         log_print('Upload failed: ' + error_str, source='openlist')   #记录失败日志
+                        if _is_openlist_auth_error(error_str):   #令牌被服务端判定失效
+                            _invalidate_openlist_client()   #丢弃缓存，下一轮重新获取令牌
+                            log_print('OpenList token rejected, will acquire a new one on next attempt', source='openlist')   #记录重登原因
                         if 'currently being uploaded' in error_str:   #检测并发上传冲突
                             log_print('File is being uploaded by another session, removing conflict...', source='openlist')   #记录冲突信息
                             try:
@@ -389,7 +674,13 @@ def upload_to_openlist_thread():   #在单独线程中执行上传操作
                 upload_result = asyncio.run(async_upload())   #运行异步上传函数并获取结果
                 
                 # 检查上传是否成功
-                if upload_result:   #上传成功
+                if upload_result is None:   #本地文件已不存在，移除队列项，等下一轮备份重新产生
+                    with upload_thread_lock:   #获取上传线程锁
+                        if (upload_file, upload_source_path) in upload_queue:   #检查文件是否仍在队列中
+                            upload_queue.remove((upload_file, upload_source_path))   #从队列中移除失效条目
+                        upload_queue_forced.discard(upload_file)   #清除强制标记
+                    log_print('Removed missing local file from upload queue: ' + upload_file, source='openlist')   #记录移除原因
+                elif upload_result:   #上传成功
                     # 上传成功，从队列中移除文件
                     upload_end_time=datetime.datetime.now()   #记录上传操作结束时间
                     upload_used_time=upload_end_time-upload_start_time   #计算上传所用时间
@@ -397,6 +688,7 @@ def upload_to_openlist_thread():   #在单独线程中执行上传操作
                     with upload_thread_lock:   #获取上传线程锁
                         if (upload_file, upload_source_path) in upload_queue:   #检查文件是否仍在队列中
                             upload_queue.remove((upload_file, upload_source_path))   #从队列中移除文件
+                        upload_queue_forced.discard(upload_file)   #已按最新内容覆盖上传，清除强制标记
                     openlist_remote_files.add(upload_file)   #添加到远端文件缓存
                 else:   #上传失败
                     # 上传失败，保留文件在队列中，等待下次上传
@@ -439,102 +731,59 @@ def upload_to_openlist_thread():   #在单独线程中执行上传操作
         else:   #队列非空但没有失败的文件（新添加的文件）
             # 队列非空但没有失败的文件（新添加的文件），继续处理
             log_print('New files detected in queue, continuing upload', source='openlist')   #记录检测到新文件
-    
+
+def upload_to_openlist_thread():   #上传线程入口：无论正常结束还是异常退出都复位运行标志
     global upload_thread_running   #声明全局变量
-    upload_thread_running = False   #标记上传线程已结束
-    log_print('Upload thread finished', source='openlist')   #记录线程结束
+    try:
+        _upload_to_openlist_thread()   #执行上传主循环
+    except Exception as e:   #线程内未预料的异常不能把标志永久留在True
+        log_print('Upload thread crashed: ' + type(e).__name__ + ': ' + str(e), source='openlist')   #记录崩溃原因
+    finally:
+        upload_thread_running = False   #标记上传线程已结束，允许下一轮重新拉起
+        log_print('Upload thread finished', source='openlist')   #记录线程结束
 
 def check_file_exists_on_openlist(file_name):   #检查文件在Openlist上是否存在（使用本地缓存）
     if not config.get('upload_to_openlist_enable'):   #检查上传功能是否启用
         return False   #未启用则返回False
-    
-    if is_file_on_openlist(file_name):   #检查文件是否在远端缓存中
-        return True   #存在则返回True
-    
-    return False   #不存在则返回False
+    if _openlist_cache_expired():   #缓存超过有效期时在后台重新拉取，本次先用旧缓存判断
+        _start_remote_cache_refresh()
+    return file_name in openlist_remote_files   #存在则返回True
 
-def test_openlist_connection():   #测试OpenList连接（登录+目标文件夹验证）
+async def _test_openlist_async(client):   #使用已认证的客户端验证目标文件夹并拉取文件列表
+    try:
+        await client.mkdir(openlist_target_folder)   #尝试创建目标文件夹（验证路径有效性）
+        log_print('OpenList target folder validated: ' + openlist_target_folder, source='openlist')   #记录验证成功
+    except Exception as e:   #创建失败，路径无效
+        log_print('OpenList target folder invalid: ' + openlist_target_folder + ', error: ' + str(e), source='openlist')   #记录路径无效
+        if _is_openlist_auth_error(e):   #401/令牌失效不是路径问题，丢弃客户端以便重新登录
+            _invalidate_openlist_client()
+        return False   #返回失败
+    return await _fetch_remote_files_async(client)   #获取远端文件列表并更新缓存
+
+def test_openlist_connection():   #测试OpenList连接（认证+目标文件夹验证+拉取文件列表）
     if not config.get('upload_to_openlist_enable'):   #检查上传功能是否启用
         return True   #未启用则直接返回成功
-    
-    if not openlist_url or not openlist_username:   #检查配置是否完整
+    auth_mode = _openlist_auth_mode()   #当前登录方式
+    has_credentials = openlist_username if auth_mode == 'password' else str(config.get('openlist_token') or '').strip()
+    if not openlist_url or not has_credentials or not openlist_target_folder:   #检查配置是否完整（密码本身可以为空）
         log_print('OpenList configuration incomplete, upload function disabled for this session', source='openlist')   #记录配置不完整
-        config['upload_to_openlist_enable'] = False   #禁用上传功能
+        config['upload_to_openlist_enable'] = False   #配置问题重试也没有意义，直接禁用
         return False   #返回失败
-    
+
     try:
-        from alist import AListUser, AListAsync   #导入AList3SDK
-        import asyncio   #导入asyncio模块
-        
-        async def async_fetch_remote_files(client):   #异步获取远端文件列表（直接调用API避免alist3库在空文件夹时抛出NoneType异常）
-            global openlist_remote_files   #声明全局变量
-            files_set = set()   #初始化文件集合
-            page = 1   #初始化页码
-            per_page = 100   #每页获取100个文件
+        client = _ensure_openlist_client()   #首次调用会登录（或装载长效令牌），之后复用
+    except Exception as e:   #认证失败（网络异常、账号密码错误、令牌为空等）
+        log_print('OpenList authentication failed: ' + str(e), source='openlist')   #记录认证失败
+        if _is_openlist_auth_error(e):   #服务端明确拒绝时清掉可能残留的客户端
+            _invalidate_openlist_client()
+        return False   #由初始化流程决定是否定时重试
 
-            while True:   #循环获取所有分页
-                try:
-                    data = json.dumps({   #构建请求体
-                        "path": openlist_target_folder,   #目标文件夹路径
-                        "password": "",   #文件夹密码（空）
-                        "page": page,   #页码
-                        "per_page": per_page,   #每页数量
-                        "refresh": False   #是否刷新缓存
-                    })
-                    r = await client._request("POST", "/api/fs/list", data=data, headers=client.headers)   #直接调用AList API获取文件列表
-                    client._isBadRequest(r, "获取失败")   #检查请求是否成功（code != 200时抛出异常）
-                    content = r.get("data", {}).get("content")   #获取文件列表内容（空文件夹时AList API返回null）
-                    if content is None:   #如果内容为None（空文件夹）
-                        break   #退出循环，无需记录错误
-                    items = content   #获取文件列表项
-                except Exception as e:   #获取失败
-                    log_print('Failed to fetch remote file list (page ' + str(page) + '): ' + str(e), source='openlist')   #记录错误
-                    break   #退出循环
-
-                if not items:   #如果当前页为空
-                    break   #退出循环
-
-                for entry in items:   #遍历当前页项目
-                    if not entry.get("is_dir", False):   #检查是否为文件（非文件夹）
-                        file_name = entry.get("name", "")   #直接从API响应获取文件名
-                        files_set.add(file_name)   #添加到文件集合
-
-                if len(items) < per_page:   #检查是否为最后一页
-                    break   #退出循环
-                page += 1   #页码加1
-
-            openlist_remote_files = files_set   #更新全局远端文件缓存
-            log_print('Fetched ' + str(len(files_set)) + ' files from remote folder', source='openlist')   #记录获取文件数量
-            return True   #返回成功
-        
-        async def async_test():   #异步测试连接函数
-            user = AListUser(openlist_username, openlist_password)   #创建AList用户对象
-            client = AListAsync(openlist_url)   #创建异步AList客户端
-            
-            login_result = await client.login(user)   #异步执行登录
-            if not login_result:   #登录失败
-                log_print('OpenList login failed, please check username and password', source='openlist')   #记录登录失败
-                return False   #返回失败
-            log_print('OpenList login successful', source='openlist')   #记录登录成功
-            
-            try:
-                await client.mkdir(openlist_target_folder)   #尝试创建目标文件夹（验证路径有效性）
-                log_print('OpenList target folder validated: ' + openlist_target_folder, source='openlist')   #记录验证成功
-            except Exception as e:   #创建失败，路径无效
-                log_print('OpenList target folder invalid: ' + openlist_target_folder + ', error: ' + str(e), source='openlist')   #记录路径无效
-                return False   #返回失败
-            
-            await async_fetch_remote_files(client)   #获取远端文件列表
-            return True   #返回成功
-        
-        result = asyncio.run(async_test())   #运行异步测试函数
-        if not result:   #测试失败
-            config['upload_to_openlist_enable'] = False   #禁用上传功能
-            log_print('Upload function disabled for this session due to connection test failure', source='openlist')   #记录禁用信息
-        return result   #返回测试结果
+    try:
+        return asyncio.run(_test_openlist_async(client))   #运行连接测试
     except Exception as e:   #捕获其他异常
         log_print('OpenList connection test failed: ' + str(e), source='openlist')   #记录连接测试失败
-        config['upload_to_openlist_enable'] = False   #禁用上传功能
+        if _is_openlist_auth_error(e):   #令牌在测试过程中失效
+            _invalidate_openlist_client()
         return False   #返回失败
 
 def upload_to_openlist():   #启动上传线程
@@ -554,46 +803,80 @@ def upload_to_openlist():   #启动上传线程
             log_print('Upload thread starting', source='openlist')   #记录线程启动
             upload_thread.daemon = True  # 设置为守护线程，随主程序终止而结束
             upload_thread_running = True   #标记上传线程正在运行
-            upload_thread.start()   #启动上传线程
+            try:
+                upload_thread.start()   #启动上传线程
+            except Exception as e:   #线程创建失败时及时复位，避免永远不再尝试
+                upload_thread_running = False   #复位运行标志
+                log_print('Failed to start upload thread: ' + str(e), source='openlist')   #记录失败原因
 
 def init_openlist_async():   #后台初始化OpenList连接和文件列表
-    global openlist_ready   #声明全局变量
-    
-    if not config.get('upload_to_openlist_enable'):   #检查上传功能是否启用
-        openlist_ready = True   #标记初始化完成
-        return   #未启用则直接返回
-    
-    log_print('OpenList initialization started in background', source='openlist')   #记录初始化开始
-    result = test_openlist_connection()   #测试连接
-    
-    if result:   #连接测试成功
-        log_print('OpenList initialization completed', source='openlist')   #记录初始化完成
-        # 清理上传队列中已存在于远端的文件，避免重复上传
-        removed_count = 0   #初始化移除计数器
-        with upload_thread_lock:   #获取上传线程锁
-            new_queue = []   #初始化新队列
-            for file_name, file_path in upload_queue:   #遍历上传队列
-                if file_name in openlist_remote_files:   #检查文件是否已在远端
-                    removed_count += 1   #移除计数加1
-                    log_print('Skipped upload (already exists on remote): ' + file_name, source='openlist')   #记录跳过信息
-                else:   #文件不在远端
-                    new_queue.append((file_name, file_path))   #添加到新队列
-            upload_queue[:] = new_queue   #替换原队列
-        if removed_count > 0:   #如果有文件被移除
-            log_print('Removed ' + str(removed_count) + ' existing files from upload queue', source='openlist')   #记录移除数量
-    else:   #连接测试失败
-        log_print('OpenList initialization failed, upload function disabled', source='openlist')   #记录初始化失败
-    
-    openlist_ready = True   #标记初始化完成
-    
-    if upload_queue and config.get('upload_to_openlist_enable'):   #检查队列非空且上传功能启用
-        upload_to_openlist()   #启动上传线程
+    global openlist_ready, openlist_init_started, openlist_init_retry_at   #声明全局变量
+
+    try:
+        if not config.get('upload_to_openlist_enable'):   #检查上传功能是否启用
+            openlist_ready = True   #标记初始化完成
+            return   #未启用则直接返回
+
+        log_print('OpenList initialization started in background', source='openlist')   #记录初始化开始
+        result = test_openlist_connection()   #测试连接
+
+        if result:   #连接测试成功
+            log_print('OpenList initialization completed', source='openlist')   #记录初始化完成
+            # 清理上传队列中已存在于远端的文件，避免重复上传
+            removed_count = 0   #初始化移除计数器
+            with upload_thread_lock:   #获取上传线程锁
+                new_queue = []   #初始化新队列
+                for file_name, file_path in upload_queue:   #遍历上传队列
+                    # 本地内容已变化的文件必须覆盖远端同名文件，不能当作“已上传”丢掉
+                    if file_name in openlist_remote_files and file_name not in upload_queue_forced:
+                        removed_count += 1   #移除计数加1
+                        log_print('Skipped upload (already exists on remote): ' + file_name, source='openlist')   #记录跳过信息
+                    else:   #文件不在远端，或本地内容已变化
+                        new_queue.append((file_name, file_path))   #添加到新队列
+                upload_queue[:] = new_queue   #替换原队列
+            if removed_count > 0:   #如果有文件被移除
+                log_print('Removed ' + str(removed_count) + ' existing files from upload queue', source='openlist')   #记录移除数量
+            openlist_ready = True   #标记初始化完成
+            if upload_queue and config.get('upload_to_openlist_enable'):   #检查队列非空且上传功能启用
+                upload_to_openlist()   #启动上传线程
+            return   #初始化成功，无需重试
+
+        if not config.get('upload_to_openlist_enable'):   #测试过程中因配置不完整被禁用，重试没有意义
+            openlist_ready = True   #标记初始化流程已结束
+            log_print('OpenList upload disabled due to incomplete configuration, retry skipped', source='openlist')   #记录跳过重试
+            return   #直接返回
+
+        if config.get('openlist_init_retry_enable'):   #连接失败但允许重试（网络未就绪、OpenList容器尚未启动等）
+            retry_interval = _numeric_config('openlist_init_retry_interval', 3600, 1)
+            openlist_init_retry_at = time.time() + retry_interval   #固定间隔重试，不做退避
+            openlist_ready = False   #保持未就绪，上传线程不会启动，队列继续累积
+            log_print('OpenList initialization failed, retry in ' + str(retry_interval) + ' seconds', source='openlist')   #记录重试计划
+        else:   #重试已关闭，沿用原行为：仅当前会话禁用上传
+            config['upload_to_openlist_enable'] = False   #当前会话禁用，不写回配置文件
+            openlist_ready = True   #标记初始化流程已结束
+            log_print('OpenList initialization failed and retry is disabled, upload function disabled for this session', source='openlist')   #记录禁用信息
+    except Exception as e:   #未预料的异常不能把 openlist_init_started 永久留在 True
+        log_print('OpenList initialization crashed: ' + type(e).__name__ + ': ' + str(e), source='openlist')
+        if not openlist_ready:   #还没就绪时按失败处理，避免永久卡在“初始化中”
+            if config.get('openlist_init_retry_enable'):
+                retry_interval = _numeric_config('openlist_init_retry_interval', 3600, 1)
+                openlist_init_retry_at = time.time() + retry_interval
+                log_print('OpenList initialization will retry in ' + str(retry_interval) + ' seconds', source='openlist')
+            else:
+                config['upload_to_openlist_enable'] = False
+                openlist_ready = True
+                log_print('OpenList initialization crashed and retry is disabled, upload function disabled for this session', source='openlist')
+    finally:
+        openlist_init_started = False   #无论成功、失败还是异常，都允许下一轮重新触发
 
 
 if config.get('upload_to_openlist_enable'):   #检查上传功能是否启用
-    if not openlist_url or not openlist_username or not openlist_target_folder:   #检查OpenList配置是否完整（密码可为空）
-        log_print('OpenList URL, username or target folder is empty, force disabled upload function, please provide valid credentials in the configuration file')   #记录配置不完整
+    _auth_mode = _openlist_auth_mode()   #按登录方式检查必填项
+    _has_credentials = openlist_username if _auth_mode == 'password' else str(config.get('openlist_token') or '').strip()
+    if not openlist_url or not _has_credentials or not openlist_target_folder:   #检查OpenList配置是否完整（密码本身可以为空）
+        log_print('OpenList URL, username/token or target folder is empty, force disabled upload function, please provide valid credentials in the configuration file')   #记录配置不完整
         config['upload_to_openlist_enable'] = False   #强制禁用上传功能
+    del _auth_mode, _has_credentials   #清理临时变量
 
 if config.get('accurate_backup_enable'):  # 检查精确备份功能是否启用
     source_path = config.get('accurate_backup_source_path')   #获取源文件夹路径
@@ -615,74 +898,74 @@ def timeout(seconds, config_key=None):   #定义超时装饰器，seconds为默�
         def wrapper(*args, **kwargs):   #包装函数
             timeout_value = seconds   #初始化超时时间为默认值
             if config_key:   #如果指定了配置键
-                timeout_value = config.get(config_key, seconds)   #从配置获取超时时间
-                if timeout_value is None or timeout_value == "":   #如果配置值为空
-                    timeout_value = seconds   #使用默认值
+                timeout_value = _numeric_config(config_key, seconds, 1)   #非法值、0或负数回退默认值，避免立即触发重启
             
-            # 超时标志
-            timeout_occurred = [False]   #使用列表实现可变对象引用
+            finished = [False]   #函数是否已结束（正常返回或抛出异常）
+            state_lock = threading.Lock()   #保护finished，避免函数返回与计时器到期同时判断
             
-            # 计时线程函数
-            def timer_thread():   #计时线程函数
-                time.sleep(timeout_value)   #等待超时时间
-                if not timeout_occurred[0]:   #如果函数还未执行完成
-                    timeout_occurred[0] = True   #标记超时发生
-                    # 先打印超时信息（此时日志文件还未关闭）
-                    log_print(f"Function {func.__name__} exceeded timeout of {timeout_value} seconds, restarting program")   #记录超时信息
-                    # 先同步移除托盘图标，再重启，避免旧图标残留在通知区域
-                    stop_tray_icon(3.0)   #直接删除图标并等待图标线程退出
-                    # 关闭日志文件，解除占用
-                    config['save_log'] = False   #先禁用后续日志写入，避免其他线程向已关闭的文件写入
-                    if 'log_file' in globals():   #检查日志文件是否存在
-                        try:
-                            log_file.flush()   #刷新缓冲区
-                            log_file.close()   #关闭日志文件
-                            # 注意：关闭后不要再调用 log_print
-                        except:   #关闭失败则忽略
-                            pass
-                    # 启动新实例
+            # 超时回调：由threading.Timer在到期时执行
+            def timer_fired():
+                with state_lock:   #与wrapper的finally互斥
+                    if finished[0]:   #函数已在计时器到期前结束，无需重启
+                        return
+                    finished[0] = True   #标记超时发生
+
+                # 先打印超时信息（此时日志文件还未关闭）
+                log_print(f"Function {func.__name__} exceeded timeout of {timeout_value} seconds, restarting program")   #记录超时信息
+                # 先同步移除托盘图标，再重启，避免旧图标残留在通知区域
+                stop_tray_icon(3.0)   #直接删除图标并等待图标线程退出
+                # 关闭日志文件，解除占用
+                config['save_log'] = False   #先禁用后续日志写入，避免其他线程向已关闭的文件写入
+                if 'log_file' in globals():   #检查日志文件是否存在
                     try:
-                        # 获取当前运行的可执行文件路径
-                        # sys.argv[0] 在打包为exe后指向实际的exe文件
-                        current_exe = sys.argv[0]   #获取当前执行文件路径
-                        if not os.path.isabs(current_exe):   #检查是否为绝对路径
-                            current_exe = os.path.abspath(current_exe)   #转换为绝对路径
-                        
-                        # 启动新实例
-                        subprocess.Popen([current_exe])   #启动新进程
-                        time.sleep(1)  # 给新进程启动时间
-                    except Exception as e:   #启动失败
-                        # 此时日志文件已关闭（save_log 已置 False），只能写控制台；无控制台时忽略写入失败
-                        try:
-                            print('Failed to start a new instance: ' + str(e))   #记录首选的启动方式失败原因
-                        except Exception:   #控制台不可用（如 pythonw、无控制台的打包模式）
-                            pass
-                        # 如果sys.argv[0]失败，尝试其他方法
-                        try:
-                            # 尝试使用__file__（适用于未打包的情况）
-                            script_path = os.path.abspath(__file__)   #获取脚本路径
-                            subprocess.Popen([sys.executable, script_path])   #使用Python解释器启动
-                            time.sleep(1)   #给新进程启动时间
-                        except:   #再次失败则忽略
-                            pass
-                    # 强制退出
-                    os._exit(1)   #强制退出当前进程
+                        log_file.flush()   #刷新缓冲区
+                        log_file.close()   #关闭日志文件
+                        # 注意：关闭后不要再调用 log_print
+                    except:   #关闭失败则忽略
+                        pass
+                # 启动新实例
+                try:
+                    # 获取当前运行的可执行文件路径
+                    # sys.argv[0] 在打包为exe后指向实际的exe文件
+                    current_exe = sys.argv[0]   #获取当前执行文件路径
+                    if not os.path.isabs(current_exe):   #检查是否为绝对路径
+                        current_exe = os.path.abspath(current_exe)   #转换为绝对路径
+
+                    # 启动新实例
+                    subprocess.Popen([current_exe, '--restarted'])   #启动新进程并告知它等待旧实例释放互斥体
+                    time.sleep(1)  # 给新进程启动时间
+                except Exception as e:   #启动失败
+                    # 此时日志文件已关闭（save_log 已置 False），只能写控制台；无控制台时忽略写入失败
+                    try:
+                        print('Failed to start a new instance: ' + str(e))   #记录首选的启动方式失败原因
+                    except Exception:   #控制台不可用（如 pythonw、无控制台的打包模式）
+                        pass
+                    # 如果sys.argv[0]失败，尝试其他方法
+                    try:
+                        # 尝试使用__file__（适用于未打包的情况）
+                        script_path = os.path.abspath(__file__)   #获取脚本路径
+                        subprocess.Popen([sys.executable, script_path, '--restarted'])   #使用Python解释器启动并传入重启标记
+                        time.sleep(1)   #给新进程启动时间
+                    except:   #再次失败则忽略
+                        pass
+                # 强制退出
+                os._exit(1)   #强制退出当前进程
             
-            # 启动计时线程
-            timer = threading.Thread(target=timer_thread)   #创建计时线程
+            # 启动一次性计时器：函数返回时cancel，不再为每轮留下睡满超时时间的线程
+            timer = threading.Timer(timeout_value, timer_fired)
             timer.daemon = True  # 守护线程，主线程退出时自动退出
-            timer.start()   #启动计时线程
+            timer.start()   #启动计时器
             
             try:
                 # 执行实际函数
-                result = func(*args, **kwargs)   #执行被装饰的函数
-                # 标记执行完成
-                timeout_occurred[0] = True   #标记函数执行完成
-                return result   #返回函数执行结果
+                return func(*args, **kwargs)   #返回函数执行结果
             except Exception as e:   #捕获函数执行异常
                 log_print(f"Error in {func.__name__}: {str(e)}")   #记录异常信息
-                timeout_occurred[0] = True   #标记执行完成（异常）
                 return None   #返回None
+            finally:
+                with state_lock:   #标记函数已结束，计时器到期后直接返回
+                    finished[0] = True
+                timer.cancel()   #取消尚未到期的计时器并唤醒其内部等待
         return wrapper   #返回包装函数
     return decorator   #返回装饰器
 
@@ -692,7 +975,7 @@ def calculate_md5(file_path):  # 计算文件的MD5值
     try:
         # 使用更大的块大小以提高性能
         with open(file_path, "rb") as f:   #以二进制只读模式打开文件
-            for chunk in iter(lambda: f.read(8192), b""):  # 使用8192字节的块大小读取文件
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):  # 使用1MB的块大小读取文件
                 hash_md5.update(chunk)   #更新MD5哈希值
         return hash_md5.hexdigest()   #返回十六进制MD5值
     except Exception as e:   #捕获异常
@@ -723,6 +1006,7 @@ def _detect_collection_attr(app):   #自动探测应用暴露的文档集合属�
     return None, None   #两种常见集合都不存在
 
 def _backup_open_files(save_folder, app_progid, use_get_object, collection_attr, file_type_label):   #通用备份函数，参数化不同Office应用的差异
+    file_collection = None   #提前占位：makedirs或COM连接失败时，异常处理分支不能再引用未定义变量
     try:   #开始异常捕获
         if not os.path.exists(save_folder):   #检查备份目录是否存在
             os.makedirs(save_folder)   #若不存在则创建备份目录（包括所有必要的父目录）
@@ -759,8 +1043,12 @@ def _backup_open_files(save_folder, app_progid, use_get_object, collection_attr,
 
             if os.path.exists(backup_file_path):   #检查备份文件是否已存在
                 if SaveAs_method_activated[target_file_name] == True:   #如果SaveAs方法已被激活
-                    log_print(target_file_name + ' has already existed in ' + save_folder + ', skipped backup (SaveAs method activated)')   #打印跳过信息
-                    continue   #跳过此次备份
+                    if os.path.exists(target_file_path):   #源文件重新可读（U盘插回、共享恢复）
+                        SaveAs_method_activated[target_file_name] = False   #解除标记，恢复常规MD5比对
+                        log_print(target_file_name + ' is accessible again, SaveAs method flag cleared')   #记录标记复位
+                    else:   #源文件仍不可读，继续用SaveAs备份
+                        log_print(target_file_name + ' has already existed in ' + save_folder + ', skipped backup (SaveAs method activated)')   #打印跳过信息
+                        continue   #跳过此次备份
                 
                 original_md5 = calculate_md5(target_file_path)   #计算源文件的MD5值
                 backup_md5 = calculate_md5(backup_file_path)   #计算备份文件的MD5值
@@ -794,20 +1082,30 @@ def _backup_open_files(save_folder, app_progid, use_get_object, collection_attr,
             log_print('Start to backup ' + target_file_name + ' to ' + save_folder)   #打印备份开始信息
             remove_readonly(backup_file_path)   #如果目标文件存在，先移除只读属性
             copy_start_time = datetime.datetime.now()   #记录复制操作开始时间
-            shutil.copy2(target_file_path, backup_file_path)   #复制文件到备份文件夹，保留元数据
+            partial_backup_path = backup_file_path + '.part'   #先写临时文件，复制成功后再替换终态文件
+            try:
+                shutil.copy2(target_file_path, partial_backup_path)   #复制到.part，避免中断时留下半截备份
+                os.replace(partial_backup_path, backup_file_path)   #原子替换：旧备份要么完整保留，要么被完整覆盖
+            except Exception:   #复制或替换失败（设备断开、磁盘满、目标被占用）
+                try:
+                    if os.path.exists(partial_backup_path):   #清理未完成的临时文件
+                        os.remove(partial_backup_path)
+                except Exception:   #清理失败不影响异常继续向上传递
+                    pass
+                raise   #交给外层异常处理，保留原有分支（FileNotFoundError走SaveAs）
             copy_end_time = datetime.datetime.now()   #记录复制操作结束时间
             copy_used_time = copy_end_time - copy_start_time   #计算复制所用时间
 
             current_time = time.time()   #获取当前时间
             os.utime(backup_file_path, (os.path.getatime(backup_file_path), current_time))   #设置修改时间为备份发生的时间
 
-            file_skip_count[target_file_name] = 0   #重置该文件的跳过计数器
             any_backup_performed = True   #标记本轮有备份操作
             log_print('Successfully backuped ' + target_file_name + ' to ' + save_folder + ' in ' + str(copy_used_time) + ' s')   #打印备份成功信息
 
             if config.get('upload_to_openlist_enable'):   #检查是否启用了OpenList上传
-                if add_to_upload_queue(target_file_name, backup_file_path):   #原子性添加到上传队列
-                    log_print(target_file_name + ' not found on OpenList, adding to upload queue')   #打印添加上传队列日志
+                # 走到这里说明是首次备份或源文件已变化：远端同名文件必须被覆盖，标记为强制上传
+                if add_to_upload_queue(target_file_name, backup_file_path, force=True):   #原子性添加到上传队列
+                    log_print(target_file_name + ' queued for upload (new or changed)')   #打印添加上传队列日志
                 else:   #文件已在队列中
                     log_print(target_file_name + ' already in upload queue, skipped')   #打印重复入队日志
         upload_to_openlist()   #启动上传线程
@@ -816,6 +1114,9 @@ def _backup_open_files(save_folder, app_progid, use_get_object, collection_attr,
             log_print('No ' + file_type_label + ' available now (Normal request)')   #打印无文件信息
 
     except FileNotFoundError:   #捕获移动存储介质移除导致的文件未找到异常，使用SaveAs方法备份
+        if file_collection is None:   #异常发生在读取文档集合之前（例如备份盘不存在）
+            log_print('Backup folder or application became unavailable before reading documents, skipped')   #记录跳过原因
+            return   #没有可遍历的文档集合，直接结束本轮
         if not os.path.exists(save_folder):   #检查备份目录是否存在
             os.makedirs(save_folder)   #若不存在则创建备份目录
             log_print('Target backup folder not found, created: ' + save_folder + ' successfully')   #打印创建成功信息
@@ -834,8 +1135,11 @@ def _backup_open_files(save_folder, app_progid, use_get_object, collection_attr,
             SaveAs_method_activated[target_file_name] = True   #标记该文件已激活SaveAs方法
             log_print('Detected access control, activated SaveAs method, successfully backuped ' + target_file_name + ' to ' + save_folder + ' in ' + str(save_used_time) + ' s')   #打印SaveAs备份成功信息
 
-            add_to_upload_queue(target_file_name, backup_file_path)   #添加到上传队列
-            upload_to_openlist()   #启动上传线程
+            if config.get('upload_to_openlist_enable'):   #检查是否启用了OpenList上传
+                if add_to_upload_queue(target_file_name, backup_file_path, force=True):   #SaveAs快照同样需要覆盖远端同名文件
+                    log_print(target_file_name + ' queued for upload (SaveAs snapshot)', source='openlist')   #打印入队日志
+        if config.get('upload_to_openlist_enable'):   #检查是否启用了OpenList上传
+            upload_to_openlist()   #循环结束后统一启动一次上传线程
     except Exception as e:   #捕获其他所有异常
         if type(e).__name__ == 'com_error':   #如果是COM错误（无打开的应用实例）
             log_print('No ' + file_type_label + ' available now (' + app_progid.split('.')[0] + ' application not detected)')   #打印应用未检测到信息
@@ -936,6 +1240,14 @@ def _persist_accurate_backup_disabled(reason=''):   #把精确备份开关永久
         _accurate_backup_disabled_persisted = False   #复位标志，允许下次再尝试
         log_print('Failed to write accurate_backup_enable=false to ' + CONFIG_PATH + ': ' + str(e) + ', disabled for this session only')
 
+def _is_same_or_subpath(child_path, parent_path):   #判断child是否等于parent或位于parent内部
+    try:
+        child = os.path.normcase(os.path.realpath(child_path))   #解析相对路径、..和符号链接
+        parent = os.path.normcase(os.path.realpath(parent_path))   #Windows下统一大小写
+        return os.path.commonpath([child, parent]) == parent   #共同前缀等于parent说明存在包含关系
+    except (ValueError, OSError):   #不同盘符、无效路径等无法比较
+        return False
+
 def accurate_backup():   #定义精确备份函数
     global accurate_backup_running   #声明全局变量
     accurate_backup_running = True   #标记精确备份正在运行
@@ -945,6 +1257,10 @@ def accurate_backup():   #定义精确备份函数
         if not source_path or not target_path:   #检查路径是否为空
             log_print('Accurate backup source or target path is empty, skipped')   #记录路径为空
             return   #返回
+        if _is_same_or_subpath(target_path, source_path):   #目标等于源或位于源内部
+            log_print('Accurate backup refused: target folder is the same as or inside the source folder, disable for this session')   #提示路径配置错误
+            config['accurate_backup_enable'] = False   #仅当前会话禁用，改好配置后重启即可
+            return   #直接返回，避免copytree把正在写入的目标再次当作源复制
         if os.path.exists(source_path):   #检查源文件夹是否存在
             log_print('Start accurate backup from ' + source_path + ' to ' + target_path)   #打印精确备份开始信息
             copy_start_time=datetime.datetime.now()   #记录复制操作开始时间
@@ -1089,13 +1405,19 @@ def global_exception_handler(exctype, value, tb):   #处理全局未捕获异常
     error_msg = "".join(traceback.format_exception(exctype, value, tb))   #格式化异常信息
     
     # 打印到控制台
-    print(f"[ERROR] {error_msg}")   #输出到控制台
+    try:
+        print(f"[ERROR] {error_msg}")   #输出到控制台
+    except Exception:   #无控制台时忽略，不能影响后续托盘清理
+        pass
     
     # 写入日志文件
     if config.get('save_log'):   #检查是否保存日志
         log_msg = time.strftime('[%H:%M:%S]') + ' [ERROR] ' + error_msg   #构建日志消息
-        log_file.write(log_msg + '\n')   #写入日志文件
-        log_file.flush()   #刷新文件缓冲区
+        try:
+            log_file.write(log_msg + '\n')   #写入日志文件
+            log_file.flush()   #刷新文件缓冲区
+        except Exception:   #日志已关闭或无权限时不能影响后续托盘清理
+            pass
 
     # 进程即将退出，先移除托盘图标，避免通知区域残留
     try:
@@ -1107,12 +1429,19 @@ def global_exception_handler(exctype, value, tb):   #处理全局未捕获异常
 sys.excepthook = global_exception_handler   #注册全局异常处理器
 
 
-print('Program initialization completed, entering main loop\n')   #打印初始化完成信息
+try:
+    print('Program initialization completed, entering main loop\n')   #打印初始化完成信息
+except Exception:   #无控制台时忽略
+    pass
 if config.get('save_log'):   #检查是否保存日志
-    log_file.write('Program initialization completed, entering main loop\n\n')   #写入日志文件
-    log_file.flush()   #刷新文件缓冲区，确保日志消息立即写入文件
+    try:
+        log_file.write('Program initialization completed, entering main loop\n\n')   #写入日志文件
+        log_file.flush()   #刷新文件缓冲区，确保日志消息立即写入文件
+    except Exception:   #日志写入失败不能阻止主循环启动
+        config['save_log'] = False
 
 while True:   #主线程无限循环，防止程序退出
+    _maybe_start_openlist_init()   #初始化失败且到达重试时间时，重新尝试连接OpenList
     if config.get('ppt_backup_enable'):   #检查PPT备份功能是否启用
         save_open_ppt_files(ppt_save_folder)   #执行PPT备份
     if config.get('word_backup_enable'):   #检查Word备份功能是否启用

@@ -5,6 +5,25 @@ import os
 import copy
 
 class ConfigEditor:
+    #数值字段的安全范围：最小值, 最大值, 非法时回退值
+    INT_FIELD_LIMITS = {
+        "interval": (1, 86400, 60),
+        "backup_timeout": (10, 86400, 600),
+        "upload_retry_wait": (1, 86400, 30),
+        "openlist_init_retry_interval": (1, 86400, 3600),
+        "openlist_token_expire_hours": (1, 8760, 48),
+        "upload_cache_expire_seconds": (1, 604800, 1800),
+    }
+
+    @staticmethod
+    def _parse_uint_text(text):   #仅接受ASCII十进制数字：'²'.isdigit()为True但int('²')会抛异常
+        if not text or not text.isascii() or not text.isdigit():
+            return None
+        try:
+            return int(text)
+        except (TypeError, ValueError):
+            return None
+
     def __init__(self, root):
         self.root = root
         self.root.title("Office Backup Utility Config Editor")
@@ -23,13 +42,13 @@ class ConfigEditor:
                 "cloud_section": "123云盘参数",
                 "cloud_params": ["client_id", "client_secret", "access_token", "folder_id"]
             },
-            "6.4": {
-                "config_file": "OBU6.4.json",
+            "6.5": {
+                "config_file": "OBU6.5.json",
                 "cloud_section": "OpenList参数",
-                "cloud_params": ["openlist_url", "openlist_username", "openlist_password", "openlist_target_folder", "openlist_upload_mode"]
+                "cloud_params": ["openlist_url", "openlist_auth_mode", "openlist_username", "openlist_password", "openlist_token", "openlist_token_expire_hours", "openlist_target_folder", "openlist_upload_mode"]
             },
-            "6.4Core": {
-                "config_file": "OBU6.4Core.json",
+            "6.5Core": {
+                "config_file": "OBU6.5Core.json",
                 "cloud_section": None,
                 "cloud_params": []
             }
@@ -88,7 +107,7 @@ class ConfigEditor:
         version_combobox = ttk.Combobox(
             version_frame, 
             textvariable=self.version_var, 
-            values=["5.0", "6.4", "6.4Core"],
+            values=["5.0", "6.5", "6.5Core"],
             state="readonly",
             width=10,
             takefocus=False
@@ -255,7 +274,7 @@ class ConfigEditor:
         test_version_combobox = ttk.Combobox(
             version_frame, 
             textvariable=self.test_version_var, 
-            values=["5.0", "6.4"],
+            values=["5.0", "6.5"],
             state="readonly",
             width=10,
             takefocus=False
@@ -379,8 +398,10 @@ class ConfigEditor:
         try:
             config_file = self.version_configs[version]["config_file"]
             if os.path.exists(config_file):
-                with open(config_file, 'r', encoding='utf-8') as f:
+                with open(config_file, 'r', encoding='utf-8-sig') as f:   #兼容记事本写入的BOM
                     config = json.load(f)
+                if not isinstance(config, dict):   #顶层必须是对象
+                    raise ValueError('配置文件根节点必须是JSON对象')
             else:
                 def show_no_config():
                     for widget in self.conn_test_results_frame.winfo_children():
@@ -455,13 +476,17 @@ class ConfigEditor:
                             ttk.Label(self.conn_test_results_frame, text=f"测试用时: {elapsed_time:.3f} 秒").pack(anchor=tk.W, padx=5, pady=5)
                         self.root.after(0, show_error)
             
-            # 测试 OpenList (版本 6.4)
-            elif version == "6.4":
+            # 测试 OpenList (版本 6.5)
+            elif version == "6.5":
                 openlist_url = config.get("openlist_url")
                 if openlist_url:
                     openlist_url = openlist_url.rstrip('/')
+                openlist_auth_mode = str(config.get("openlist_auth_mode") or "password").strip().lower()
+                if openlist_auth_mode not in ("password", "token"):
+                    openlist_auth_mode = "password"
                 openlist_username = config.get("openlist_username")
                 openlist_password = config.get("openlist_password")
+                openlist_token = str(config.get("openlist_token") or "").strip()
                 openlist_target_folder = config.get("openlist_target_folder", "/")
                 if openlist_target_folder:
                     openlist_target_folder = openlist_target_folder.rstrip('/')
@@ -470,7 +495,9 @@ class ConfigEditor:
                 if not openlist_target_folder or openlist_target_folder == '':
                     openlist_target_folder = '/'
                 
-                if not openlist_url or not openlist_username:
+                # 按登录方式检查必填项：令牌方式不要求用户名
+                has_credentials = openlist_username if openlist_auth_mode == "password" else openlist_token
+                if not openlist_url or not has_credentials:
                     def show_incomplete_params():
                         for widget in self.conn_test_results_frame.winfo_children():
                             widget.destroy()
@@ -495,7 +522,8 @@ class ConfigEditor:
                             result_frame = ttk.LabelFrame(self.conn_test_results_frame, text="OpenList: 登录测试成功")
                             result_frame.pack(fill=tk.X, padx=5, pady=2)
                             ttk.Label(result_frame, text=f"  服务器 URL: {openlist_url}").pack(anchor=tk.W, padx=10, pady=1)
-                            ttk.Label(result_frame, text=f"  用户名: {openlist_username}").pack(anchor=tk.W, padx=10, pady=1)
+                            account_label = f"  用户名: {openlist_username}" if openlist_auth_mode == "password" else "  登录方式: 长效令牌"
+                            ttk.Label(result_frame, text=account_label).pack(anchor=tk.W, padx=10, pady=1)
                             ttk.Label(result_frame, text="  上传测试进行中...", foreground="blue").pack(anchor=tk.W, padx=10, pady=1)
                         
                         # 更新上传测试结果
@@ -549,6 +577,7 @@ class ConfigEditor:
                             else:
                                 target_file_path = openlist_target_folder + '/' + test_file_name
                             
+                            client.headers['Overwrite'] = 'true'   #上次测试中断可能残留同名文件，显式覆盖
                             try:
                                 result_data['upload_success'] = await client.upload(target_file_path, test_file_path)
                                 if result_data['upload_success']:
@@ -559,6 +588,8 @@ class ConfigEditor:
                                         result_data['delete_error'] = str(delete_error)
                             except Exception as upload_error:
                                 result_data['upload_error'] = str(upload_error)
+                            finally:
+                                client.headers.pop('Overwrite', None)   #不要把这个头带到后续请求
                             
                             # 删除本地临时文件
                             try:
@@ -570,13 +601,17 @@ class ConfigEditor:
                         
                         # 运行异步测试并更新结果
                         def run_async_test():
-                            # 先登录
+                            # 先登录（或装载长效令牌）
                             loop = asyncio.new_event_loop()
                             asyncio.set_event_loop(loop)
                             try:
-                                user = AListUser(openlist_username, openlist_password)
                                 client = AListAsync(openlist_url)
-                                loop.run_until_complete(client.login(user))   #登录失败会抛异常，由外层except捕获
+                                if openlist_auth_mode == "token":
+                                    client.token = openlist_token   #长效令牌直接用于Authorization，不调用登录接口
+                                    client.headers["Authorization"] = openlist_token
+                                else:
+                                    user = AListUser(openlist_username, openlist_password)
+                                    loop.run_until_complete(client.login(user))   #登录失败会抛异常，由外层except捕获
                                 
                                 # 显示登录成功信息
                                 self.root.after(0, show_login_success)
@@ -584,6 +619,15 @@ class ConfigEditor:
                                 # 运行上传测试
                                 result_data = loop.run_until_complete(test_upload_and_delete(client))
                                 self.root.after(0, lambda: update_upload_result(result_data))
+                            except Exception as e:
+                                error_detail = str(e)   #先固化异常文本，闭包延迟到主线程执行时 e 已被删除
+                                def show_test_error():
+                                    for widget in self.conn_test_results_frame.winfo_children():
+                                        widget.destroy()
+                                    ttk.Label(self.conn_test_results_frame, text=f"OpenList: 登录或测试失败 - {error_detail}", foreground="red").pack(anchor=tk.W, padx=5, pady=2)
+                                    elapsed_time = time.time() - start_time
+                                    ttk.Label(self.conn_test_results_frame, text=f"测试用时: {elapsed_time:.3f} 秒").pack(anchor=tk.W, padx=5, pady=5)
+                                self.root.after(0, show_test_error)
                             finally:
                                 loop.close()
                         
@@ -600,6 +644,15 @@ class ConfigEditor:
                             elapsed_time = time.time() - start_time
                             ttk.Label(self.conn_test_results_frame, text=f"测试用时: {elapsed_time:.3f} 秒").pack(anchor=tk.W, padx=5, pady=5)
                         self.root.after(0, show_openlist_error)
+
+            else:   #6.5Core 及未知版本没有云盘上传功能，避免界面停在“正在测试”
+                def show_unsupported():
+                    for widget in self.conn_test_results_frame.winfo_children():
+                        widget.destroy()
+                    ttk.Label(self.conn_test_results_frame, text=f"{version} 版本没有云盘上传功能", foreground="orange").pack(anchor=tk.W, padx=5, pady=2)
+                    elapsed_time = time.time() - start_time
+                    ttk.Label(self.conn_test_results_frame, text=f"测试用时: {elapsed_time:.3f} 秒").pack(anchor=tk.W, padx=5, pady=5)
+                self.root.after(0, show_unsupported)
         
         # 启动后台线程
         thread = threading.Thread(target=run_test_in_thread, daemon=True)
@@ -651,8 +704,10 @@ class ConfigEditor:
             config_changed = False
             default_config = self.get_default_config()
             if os.path.exists(config_file):
-                with open(config_file, 'r', encoding='utf-8') as f:
+                with open(config_file, 'r', encoding='utf-8-sig') as f:   #兼容记事本写入的BOM
                     loaded_config = json.load(f)
+                if not isinstance(loaded_config, dict):   #顶层必须是对象，否则后续按键遍历会崩溃
+                    raise ValueError('配置文件根节点必须是JSON对象')
                 
                 # 只保留当前版本默认配置中存在的键，过滤掉旧版本的键
                 self.config_data = {}
@@ -725,7 +780,7 @@ class ConfigEditor:
                 "show_console_window_at_startup": False,
                 "save_log": True
             }
-        elif self.current_version == "6.4":
+        elif self.current_version == "6.5":
             return {
                 "ppt_backup_path": "C:\\Officebackup\\pptbackup",
                 "word_backup_path": "C:\\Officebackup\\wordbackup",
@@ -740,10 +795,15 @@ class ConfigEditor:
                 "custom_collection_attr": "auto",
                 "upload_to_openlist_enable": True,
                 "openlist_url": "",
+                "openlist_auth_mode": "password",
                 "openlist_username": "",
                 "openlist_password": "",
+                "openlist_token": "",
+                "openlist_token_expire_hours": 48,
                 "openlist_target_folder": "",
                 "openlist_upload_mode": "standard",
+                "openlist_init_retry_enable": True,
+                "openlist_init_retry_interval": 3600,
                 "accurate_backup_enable": False,
                 "accurate_backup_source_path": "",
                 "accurate_backup_target_path": "",
@@ -754,9 +814,10 @@ class ConfigEditor:
                 "log_abnormal_upload": False,
                 "backup_timeout": 600,
                 "upload_retry_wait": 30,
-                "upload_max_retries": ""
+                "upload_max_retries": "",
+                "upload_cache_expire_seconds": 1800
             }
-        elif self.current_version == "6.4Core":
+        elif self.current_version == "6.5Core":
             return {
                 "ppt_backup_path": "C:\\Officebackup\\pptbackup",
                 "word_backup_path": "C:\\Officebackup\\wordbackup",
@@ -803,7 +864,7 @@ class ConfigEditor:
         if cloud_section and cloud_params:
             if self.current_version == "5.0" and "upload_to_123pan_enable" in default_config:
                 sections["功能开关"].append("upload_to_123pan_enable")
-            elif self.current_version == "6.4" and "upload_to_openlist_enable" in default_config:
+            elif self.current_version == "6.5" and "upload_to_openlist_enable" in default_config:
                 sections["功能开关"].append("upload_to_openlist_enable")
             sections[cloud_section] = [k for k in cloud_params if k in default_config]
         
@@ -814,14 +875,14 @@ class ConfigEditor:
         sections["精确备份"] = [k for k in ["accurate_backup_enable", "accurate_backup_source_path", "accurate_backup_target_path"] if k in default_config]
         
         # 添加控制台和日志设置，只包含当前版本默认配置中存在的键
-        if self.current_version == "6.4":
+        if self.current_version == "6.5":
             sections["界面与日志"] = [k for k in ["hide_tray_icon", "show_console_window_at_startup", "save_log", "archive_previous_log", "log_abnormal_upload"] if k in default_config]
         else:
             sections["控制台与日志"] = [k for k in ["show_console_window_at_startup", "save_log", "archive_previous_log"] if k in default_config]
         
         # 添加超时和重试设置，只包含当前版本默认配置中存在的键
-        if self.current_version == "6.4":
-            sections["超时与重试"] = [k for k in ["backup_timeout", "upload_retry_wait", "upload_max_retries"] if k in default_config]
+        if self.current_version == "6.5":
+            sections["超时与重试"] = [k for k in ["backup_timeout", "upload_retry_wait", "upload_max_retries", "upload_cache_expire_seconds", "openlist_init_retry_enable", "openlist_init_retry_interval"] if k in default_config]
         else:
             sections["超时设置"] = [k for k in ["backup_timeout"] if k in default_config]
         
@@ -857,9 +918,32 @@ class ConfigEditor:
             var.trace_add("write", lambda *args, k=key, v=var: self.on_config_change(k, v.get()))
             ttk.Checkbutton(frame, variable=var, takefocus=False).pack(side=tk.LEFT, padx=5)
         elif isinstance(value, int):
-            var = tk.StringVar(value=str(value))
-            var.trace_add("write", lambda *args, k=key, v=var: self.on_config_change(k, int(v.get()) if v.get().isdigit() else 0))
-            entry = ttk.Entry(frame, textvariable=var, takefocus=False)
+            minimum, maximum, fallback = self.INT_FIELD_LIMITS.get(key, (0, 10 ** 9, value))   #数值字段的安全范围
+            var = tk.StringVar(value=str(value))   #原样显示，非法值在失焦时恢复
+            state = {'last': value if minimum <= value <= maximum else fallback}   #记录最近一次有效值
+
+            def commit_int(*_args, k=key, v=var, lo=minimum, hi=maximum, st=state):   #只在输入合法时写配置
+                number = self._parse_uint_text(v.get())
+                if number is None:   #空值或非数字不写盘，避免变成0
+                    return
+                if number < lo or number > hi:   #越界值不写盘
+                    return
+                st['last'] = number   #记住最近有效值
+                self.on_config_change(k, number)
+
+            def restore_int(event=None, k=key, v=var, lo=minimum, hi=maximum, st=state):   #失焦或回车时校验
+                number = self._parse_uint_text(v.get())
+                if number is not None and lo <= number <= hi:   #合法值已由trace写入
+                    return
+                if getattr(self, 'status_var', None) is not None:   #状态栏提示原因
+                    self.status_var.set(k + ' 需在 ' + str(lo) + '~' + str(hi) + ' 之间，已恢复为 ' + str(st['last']))
+                v.set(str(st['last']))   #恢复最近有效值，trace会以合法值写回
+
+            var.trace_add("write", lambda *args: commit_int())
+            vcmd = (self.root.register(lambda s: s == '' or (s.isascii() and s.isdigit())), '%P')   #从输入源头拦截非ASCII数字
+            entry = ttk.Entry(frame, textvariable=var, takefocus=False, validate='key', validatecommand=vcmd)
+            entry.bind('<FocusOut>', restore_int)
+            entry.bind('<Return>', restore_int)
             entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         else:  # 字符串
             var = tk.StringVar(value=str(value))
@@ -868,6 +952,10 @@ class ConfigEditor:
             # 为OpenList上传模式提供下拉选择
             if key == "openlist_upload_mode":
                 combo = ttk.Combobox(frame, textvariable=var, values=["chunked", "standard"], state="readonly", takefocus=False)
+                combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+            # OpenList登录方式：账号+密码，或长效令牌
+            elif key == "openlist_auth_mode":
+                combo = ttk.Combobox(frame, textvariable=var, values=["password", "token"], state="readonly", takefocus=False)
                 combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
             # 自定义ProgID的获取方式：auto为自动回退，getobject仅连接，dispatch由COM启动
             elif key == "custom_com_access_mode":
@@ -962,8 +1050,20 @@ class ConfigEditor:
             self.status_var.set("保存失败")
     
     def save_config_to_file(self, config, file_path):
-        with open(file_path, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=4, ensure_ascii=False)
+        tmp_path = file_path + '.tmp'   #先写临时文件，避免断电或崩溃留下半截JSON
+        try:
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(config, f, indent=4, ensure_ascii=False)
+                f.flush()   #刷新Python缓冲区
+                os.fsync(f.fileno())   #落盘，确保数据真正写入磁盘
+            os.replace(tmp_path, file_path)   #同目录原子替换，旧配置要么完整保留、要么被完整替换
+        except Exception:   #序列化或写入失败时清理临时文件
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:   #清理失败不掩盖原始异常
+                pass
+            raise
     
     def undo(self):
         if self.history_index > 0:
@@ -1042,10 +1142,15 @@ class ConfigEditor:
             "folder_id": "123云盘文件夹ID",
             "upload_to_openlist_enable": "启用OpenList上传",
             "openlist_url": "OpenList服务器地址",
+            "openlist_auth_mode": "OpenList登录方式",
             "openlist_username": "OpenList用户名",
             "openlist_password": "OpenList密码",
+            "openlist_token": "OpenList长效令牌",
+            "openlist_token_expire_hours": "登录令牌有效期(小时)",
             "openlist_target_folder": "OpenList目标文件夹",
             "openlist_upload_mode": "OpenList上传模式",
+            "openlist_init_retry_enable": "初始化失败自动重试",
+            "openlist_init_retry_interval": "初始化重试间隔(秒)",
             "accurate_backup_enable": "启用精确备份",
             "accurate_backup_source_path": "精确备份源路径",
             "accurate_backup_target_path": "精确备份目标路径",
@@ -1061,7 +1166,8 @@ class ConfigEditor:
             "log_abnormal_upload": "记录上传异常文件",
             "backup_timeout": "备份超时时间(秒)",
             "upload_retry_wait": "上传重试等待(秒)",
-            "upload_max_retries": "上传最大重试次数"
+            "upload_max_retries": "上传最大重试次数",
+            "upload_cache_expire_seconds": "远端缓存有效期(秒)"
         }
         
         if self.key_name_mode == "simple" and key in key_map:
@@ -1079,8 +1185,8 @@ class ConfigEditor:
         # 根据版本确定程序文件
         program_files = {
             "5.0": "OfficebackupSingle5.0",
-            "6.4": "Officebackup6.4",
-            "6.4Core": "Officebackup6.4Core"
+            "6.5": "Officebackup6.5",
+            "6.5Core": "Officebackup6.5Core"
         }
         
         if version in program_files:

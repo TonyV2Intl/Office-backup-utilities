@@ -186,6 +186,6 @@ cython_debug/
 *.txt
 
 !OfficebackupSingleConfig-example.json
-!OBU6.4-example.json
-!OBU6.4Core-example.json
+!OBU6.5-example.json
+!OBU6.5Core-example.json
 !OBUlatest-example.log
